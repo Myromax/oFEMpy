@@ -1,4 +1,5 @@
-import sympy as sym
+# import sympy as sym
+from sympy.vector import CoordSys3D, Del
 import LegPoly
 
 # u = sym.Symbol('u')
@@ -6,13 +7,17 @@ import LegPoly
 # t = sym.Symbol('t')
 # c = sym.Symbol('c')
 
-u,x,t,c = sym.symbols('u x t c')
+# x,t,c = sym.symbols('x t c')
 
-dr = u
-l1 = 1-u
-l2 = u
+R = CoordSys3D('R')
 
-N = [l1,l2]
+dr = R.x
+l1 = 1-R.x-R.y-R.z
+l2 = R.x
+l3 = R.y
+l4 = R.z
+
+N = [l1,l2,l3,l4]
 E = []
 
 leg = LegPoly.LegPoly()
@@ -20,7 +25,8 @@ leg.computePolynomials(3)
 
 phi = N;
 dphi = []
+delop = Del()
 for i in phi:
-    dphi.append(sym.diff(i,dr))
+    dphi.append(delop.gradient(i).doit())
 
 print(dphi)
