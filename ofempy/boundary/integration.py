@@ -80,7 +80,8 @@ class BoundaryQuadrature:
     def evaluate(self, value, X):
         """Values of ``value`` at ``X`` (Nf, Nq, dim): constant, f(X) or f(X, n)."""
         if not callable(value):
-            return np.broadcast_to(np.asarray(value, dtype=float), X.shape[:2])
+            v = np.asarray(value)
+            return np.broadcast_to(v if np.iscomplexobj(v) else v.astype(float), X.shape[:2])
         nf, nq, dim = X.shape
         pts = X.reshape(-1, dim)
         try:
@@ -92,7 +93,8 @@ class BoundaryQuadrature:
             v = value(pts, n)
         else:
             v = value(pts)
-        return np.asarray(v, dtype=float).reshape(nf, nq)
+        v = np.asarray(v)
+        return (v if np.iscomplexobj(v) else v.astype(float)).reshape(nf, nq)
 
 
 def owners(el2x, idx):

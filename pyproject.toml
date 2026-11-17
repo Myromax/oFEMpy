@@ -13,6 +13,7 @@ dependencies = [
     "sympy>=1.12",
     "gmsh>=4.11",
     "meshio>=5.3",
+    "pyamg>=5.0",
 ]
 
 [project.optional-dependencies]

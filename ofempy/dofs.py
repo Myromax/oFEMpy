@@ -95,6 +95,28 @@ class DOFHandler:
                 out.append(table[np.asarray(ids)].ravel())
         return np.unique(np.concatenate(out)) if out else np.zeros(0, dtype=_IDX)
 
+    def ams_dofs(self, phys):
+        """Columns of ``HCurlElement.ams`` that vanish on the Dirichlet boundary.
+
+        Port of AMSDOFs: the nodes not on a fixed boundary, then the
+        non-Whitney DOFs that are free (column ``Nco + d - Ned`` for DOF d).
+        Call after ``assemble``.  Unlike AMSDOFs.m, every fixed boundary is
+        excluded (AMSDOFs.m reset the edge and face lists in its loop, so
+        only the last boundary's were removed) and natural boundaries are
+        not.
+        """
+        from .boundary import FixedBoundary
+
+        g = self.geom
+        on_bd = np.zeros(g.Nco, dtype=bool)
+        for b in g.bd:
+            if isinstance(b.condition, FixedBoundary):
+                on_bd[np.unique(b.condition.cells)] = True
+        nodes = np.flatnonzero(~on_bd)
+        higher = np.arange(g.Ned, self.Nd)
+        higher = higher[~self.fixed[higher]]
+        return np.concatenate([nodes, g.Nco + higher - g.Ned])
+
     def reduce_dofs(self, bc):
         """Mark the DOFs on the entities of boundary condition ``bc`` as fixed."""
         d = self.entity_dofs(bc.nodes, bc.edges, bc.faces, getattr(bc, "interiors", None))

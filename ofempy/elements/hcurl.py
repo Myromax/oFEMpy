@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import scipy.sparse as sps
 import sympy as sp
 
 from ..assembly import geometry_factor, material_times, points, ref_tensor_matrices, to_sparse, to_vector
@@ -62,16 +63,20 @@ class HCurlElement:
             ke = [(0, 1), (0, 2), (1, 2)]
             E = [W(a, b) for a, b in ke]
             E += [grad(legIntS(i, l[a], l[b]), V) for i in range(p) for a, b in ke]
-            I = []
+            I, Igrad = [], []
             for i in range(p - 1):
                 for j in range(p - i - 1):
                     m = legIntS(i, l[1], l[0])
                     n = l[2] * leg.leg[j].subs(x, 2 * l[2] - 1)
                     gm, gn = grad(m, V), grad(n, V)
-                    I += [gm * n + m * gn, gm * n - m * gn]
+                    I += [gm * n + m * gn, gm * n - m * gn]  # the first is grad(m n)
+                    Igrad += [True, False]
                     if i == 0:
                         I.append((g[0] * l[1] - l[0] * g[1]) * n)
+                        Igrad.append(False)
             fields = [E + I] * 2
+            self._face_grad = np.zeros(0, dtype=bool)
+            self._interior_grad = np.array(Igrad, dtype=bool)
             ops = [[sp.Matrix([curl2(f, V)]) for f in fs] for fs in fields]
             self.interiorDOFs = len(I)
         else:
@@ -83,7 +88,7 @@ class HCurlElement:
             kf = ([(0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3)],
                   [(0, 2, 1), (0, 1, 3), (0, 2, 3), (2, 1, 3)])
             fields = []
-            I = []
+            I, Igrad = [], []
             for i in range(p - 2):
                 for j in range(p - 2 - i):
                     for k in range(p - 2 - i - j):
@@ -94,8 +99,10 @@ class HCurlElement:
                         I += [grad(m * n * q, V),
                               gm * n * q - m * gn * q + m * n * gq,
                               gm * n * q + m * gn * q - m * n * gq]
+                        Igrad += [True, False, False]
                         if i == 0:
                             I.append((l[1] * g[0] - l[0] * g[1]) * n * q)
+                            Igrad.append(False)
             for r in range(2):
                 E = [W(a, b) for a, b in ke]
                 if r == 1:
@@ -105,7 +112,7 @@ class HCurlElement:
                         if r == 1 and k == 3:
                             a, b = b, a
                         E.append(grad(legIntS(i, l[a], l[b]), V))
-                F = []
+                F, Fgrad = [], []
                 for a, b, c in kf[r]:
                     for i in range(p - 1):
                         for j in range(p - i - 1):
@@ -114,12 +121,16 @@ class HCurlElement:
                                                          simultaneous=True)
                             gm, gn = grad(m, V), grad(n, V)
                             F += [grad(m * n, V), gn * m - n * gm]
+                            Fgrad += [True, False]
                             if i == 0:
                                 F.append((g[a] * l[b] - l[a] * g[b]) * n)
+                                Fgrad.append(False)
                 fields.append(E + F + I)
             ops = [[curl3(f, V) for f in fs] for fs in fields]
             self.faceDOFs = len(F) // 4
             self.interiorDOFs = len(I)
+            self._face_grad = np.array(Fgrad[: self.faceDOFs], dtype=bool)
+            self._interior_grad = np.array(Igrad, dtype=bool)
         self.basis = VectorBasis(V, fields, ops)
         self.DOFsPerElement = self.basis.Ns
         return self
@@ -244,6 +255,40 @@ class HCurlElement:
             F = F + wq[q] * np.einsum("ed,eds->es", fq, c)
         # curl phi = (Dk) curl_ref / detD and dx = |detD| dx_ref
         return to_vector(F * np.sign(detD)[:, None], dofs, phys.DOFs.Nd)
+
+    # ------------------------------------------------ auxiliary spaces
+    def ams(self, phys):
+        """Discrete gradient ``G`` (Nd x (Nco + Nd - Ned)), MATLAB ``HCurlElement.AMS``.
+
+        Columns: the mesh nodes (gradients of the hat functions, expressed
+        in the Whitney DOFs: -1 at the first, +1 at the second edge node),
+        then one column per non-Whitney DOF, which is the identity on the
+        DOFs whose basis function is a gradient (higher edge functions, the
+        gradient face and interior functions) and zero otherwise.  Zero
+        columns are dropped by the preconditioners.
+
+        Unlike AMS.m, the gradient functions are marked while the basis is
+        built; AMS.m's stencil has the wrong size for the 2D interior
+        functions of degree >= 3.
+        """
+        self._check()
+        g, dofs = phys.geometry, phys.DOFs
+        ned, nco, nd = g.Ned, g.Nco, dofs.Nd
+        e = np.arange(ned)
+        rows = [e, e]
+        cols = [g.ed[:, 0].astype(np.int64), g.ed[:, 1].astype(np.int64)]
+        vals = [-np.ones(ned), np.ones(ned)]
+        grad_dofs = [dofs.e2DOF[:, 1:].ravel()]
+        if dofs.f2DOF is not None and self._face_grad.any():
+            grad_dofs.append(dofs.f2DOF[:, self._face_grad].ravel())
+        if dofs.i2DOF is not None and self._interior_grad.any():
+            grad_dofs.append(dofs.i2DOF[:, self._interior_grad].ravel())
+        gd = np.concatenate(grad_dofs).astype(np.int64)
+        rows.append(gd)
+        cols.append(nco + gd - ned)
+        vals.append(np.ones(gd.size))
+        return sps.csr_array((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
+                             shape=(nd, nco + nd - ned))
 
     # -------------------------------------------------------- evaluation
     def evaluate(self, phys, u, l=None):

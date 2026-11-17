@@ -102,20 +102,38 @@ class DirichletEdge(_TraceBoundary):
         self.nodes = np.zeros(0, dtype=np.int64)
 
     def _trace(self, phys, X):
-        g, q = phys.geometry, self.quad
-        e = q.elem
-        phi = np.einsum("fij,fqjs->fqis", g.DinvT[e], q.reference_basis(phys.element.N, X))
-        data = self._data(X)
-        n = q.normal[:, None, :]  # (Nf, 1, dim)
-        if g.dim == 2:
-            tan = np.stack([-n[..., 1], n[..., 0]], axis=-1)  # (Nf, 1, 2)
-            T = np.einsum("fqd,fqds->fqs", np.broadcast_to(tan, X.shape), phi)[:, :, None, :]
-            G = np.einsum("fqd,fqd->fq", np.broadcast_to(tan, X.shape), data)[:, :, None]
-        else:
-            nn = np.broadcast_to(n, X.shape)
-            T = phi - nn[..., None] * np.einsum("fqd,fqds->fqs", nn, phi)[:, :, None, :]
-            G = data - nn * np.einsum("fqd,fqd->fq", nn, data)[..., None]
-        return T, G
+        T = tangential_trace(phys, self.quad, X)
+        return T, tangential_part(self.quad, X, self._data(X))
+
+
+def _tangents(quad, X):
+    """2D: unit tangents (Nf, Nq, 2); 3D: unit normals (Nf, Nq, 3)."""
+    n = np.broadcast_to(quad.normal[:, None, :], X.shape)
+    if X.shape[2] == 2:
+        return np.stack([-n[..., 1], n[..., 0]], axis=-1)
+    return n
+
+
+def tangential_trace(phys, quad, X):
+    """Tangential trace of the H(curl) basis of the adjacent elements at ``X``.
+
+    2D: ``phi . t`` (Nf, Nq, 1, Ns); 3D: ``phi - (phi . n) n`` (Nf, Nq, 3, Ns),
+    whose products equal those of ``n x phi``.
+    """
+    g, e = phys.geometry, quad.elem
+    phi = np.einsum("fij,fqjs->fqis", g.DinvT[e], quad.reference_basis(phys.element.N, X))
+    v = _tangents(quad, X)
+    if g.dim == 2:
+        return np.einsum("fqd,fqds->fqs", v, phi)[:, :, None, :]
+    return phi - v[..., None] * np.einsum("fqd,fqds->fqs", v, phi)[:, :, None, :]
+
+
+def tangential_part(quad, X, data):
+    """Tangential part of vector data (Nf, Nq, dim), matching :func:`tangential_trace`."""
+    v = _tangents(quad, X)
+    if X.shape[2] == 2:
+        return np.einsum("fqd,fqd->fq", v, data)[:, :, None]
+    return data - v * np.einsum("fqd,fqd->fq", v, data)[..., None]
 
 
 class NormalTrace(_TraceBoundary):

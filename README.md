@@ -74,6 +74,29 @@ Physical groups follow the oFEM naming: `M:` parts, `BD:` boundaries,
   constant or function data.  MATLAB's DirichletEdge.m is only correct for
   zero data (for a constant field it gives Whitney coefficients of the
   wrong sign and size), NormalTrace.m supports zero only.
+* Solvers and preconditioners (`ofempy.solvers`, `ofempy.preconditioners`)
+  keep MATLAB's memory design: the system matrix and every AMG level are
+  stored as `tril(A)` + `diag(A)` only.  The triangle is kept with a unit
+  diagonal so that both Gauss-Seidel sweeps run in SciPy without copying it.
+  Aggregation uses PyAMG's C++ `standard_aggregation` (the same greedy
+  algorithm; isolated nodes are numbered last).  The AMG damping estimate
+  uses a seeded random start (MATLAB: `rand`).
+* SciPy has no sparse or incomplete Cholesky: `'chol'` uses CHOLMOD if
+  scikit-sparse is installed, else SuperLU; `'ict'` uses ILUT (`spilu`).
+  `AdditiveJacobi.gradient_correction` also offers `solver='amg'`.
+* `HCurlElement.ams` marks the gradient basis functions while building the
+  basis (AMS.m's stencil has the wrong size for the 2D interior functions of
+  degree >= 3); `DOFHandler.ams_dofs` excludes every Dirichlet boundary
+  (AMSDOFs.m only the last one's edges and faces).
+* `lobpcg_mod_proj(X, S, M, n, maxit, tol, Y, dofs, YMY)` (MATLAB argument
+  order without the unused `C`).  The older LOBPCG variants, `MultiLevelV`
+  (unfinished) and `pcgTest` are not ported; SciPy has `lobpcg` and `cg`.
+* `AbsorbingBoundaryCondition(name, mesh, factor)` adds
+  `factor * int (n x u).(n x v)` for any degree in 2D/3D (MATLAB: lowest
+  order on faces in the xy plane only).  `WaveguideInput(u_in, x, name,
+  mesh)` interpolates the mode samples like MATLAB (mean of the 10 nearest)
+  and sets them with the DirichletEdge projection (MATLAB assigned
+  `value . t` to every edge DOF, wrong sign for the Whitney DOFs).
 * `HCurlElement.evaluate` / `HDivElement.evaluate` return field and
   curl / divergence at reference points of every element (MATLAB `curl`,
   `evaluate`).
@@ -117,6 +140,16 @@ cap.export_vtu("export/2dCapacitor", "U", cell_data={"E": cap.grad_cell()})
   constant and function volume forces, the curl load, the velocity term and
   the free DOFs with PEC / zero normal trace agree to 1e-15 for degree 0–2
   on the rect, channel and cube_h2 example meshes.
+* `AMS` and `AMSDOFs` are identical for degree 0–2 in 2D and 3D.
+* PEC cube (preconditionerScaling.m, MATLAB's right hand sides), PCG
+  iterations for h = 2, 4, 6, 8: none 72/167/244/322 (MATLAB
+  72/168/245/322), AdditiveJacobi 31/53/67/86 (same), HX multiplicative
+  9/10/11/11 (9/10/11/10), HX additive 17/21/21/23 (same).
+* Eddy current sweep (eddyCurrentSweep.m, wire mesh, 93k DOFs): magnetic
+  energy and losses agree to 7 digits at 1e2 ... 1e6 Hz; HX BiCGStab
+  iterations 13/14/19/21/17 (MATLAB 13/14.5/19/20.5/17).
+* Maxwell eigenvalues (MaxwellEigenvalue2D, degree 0–2): identical to
+  MATLAB's lobpcgModProj and to a dense eigensolver.
 
 ## Performance
 
@@ -128,6 +161,16 @@ Unit cube, 560,380 tetrahedra, one process per run (MATLAB R2026a):
 | DOF numbering, degree 1 / 2 | 0.02 s / 0.05 s | 0.00 s / 0.02 s |
 | Assemble S + M, degree 1 (98k DOFs) | 0.7 s | 0.6 s |
 | Assemble S + M, degree 2 (774k DOFs) | 5.9 s | 3.7 s |
+
+Hiptmair-Xu, PEC cube with lowest order H(curl), PCG on S + M to 1e-8:
+
+| | MATLAB (941k free DOFs) | Python (976k free DOFs) |
+|---|---|---|
+| iterations | 11 | 11 |
+| HX setup | 5.6 s | 8.8 s |
+| PCG solve | 3.2 s (0.29 s/it) | 6.7 s (0.61 s/it) |
+
+Python peaks at 3.1 GB for this run (mesh, assembly and HX).
 
 Note: oFEM's MEX reader only reads MSH 2.2; write meshes for MATLAB with
 `gmsh.option.setNumber("Mesh.MshFileVersion", 2.2)`.
@@ -147,8 +190,11 @@ Note: oFEM's MEX reader only reads MSH 2.2; write meshes for MATLAB with
 | `boundary/Neumann.m`, `boundary/Robin.m` | `ofempy/boundary/natural.py` | done (any degree, 2D/3D) |
 | `Initial_Condition.m` | `ofempy/problem.py` (`InitialCondition`) | done |
 | `Volume_force.m`, `materials/Material.m` | `ofempy/volume_force.py`, `ofempy/materials.py` | done |
-| `elements/HCurlElement.m` | `ofempy/elements/hcurl.py` | done (`AMS`, `el2edges` open) |
+| `elements/HCurlElement.m` | `ofempy/elements/hcurl.py` | done incl. `AMS` (`el2edges` open) |
 | `elements/HDivElement.m` | `ofempy/elements/hdiv.py` | done |
 | `boundary/DirichletEdge.m`, `boundary/NormalTrace.m` | `ofempy/boundary/traces.py` | done (L2 projection) |
-| `AbsorbingBoundaryCondition.m`, `WaveguideInput.m`, Nedelec variants | | open (unused by the examples) |
-| solvers, preconditioners, tools (`reconstruct*`, `pointLocation`), oBEM | | open |
+| `AbsorbingBoundaryCondition.m`, `WaveguideInput.m` | `ofempy/boundary/absorbing.py` | done |
+| `preconditioners/SmoothedAggregationAMG.m`, `HiptmairXu.m`, `AdditiveJacobi.m` | `ofempy/preconditioners/` | done |
+| `solvers/lobpcgModProj.m` | `ofempy/solvers/lobpcg.py` | done |
+| older LOBPCG variants, `MultiLevelV.m`, `pcgTest.m`, Nedelec variants | | not ported |
+| tools (`reconstruct*`, `pointLocation`, `exportAtQuad`, ...), oBEM, `.inp` | | open |
