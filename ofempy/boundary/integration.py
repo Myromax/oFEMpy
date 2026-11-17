@@ -24,7 +24,7 @@ class BoundaryQuadrature:
     pointing out of that element, ``meas`` (Nf,) length / area.
     """
 
-    def __init__(self, mesh, cells, edges=None, faces=None):
+    def __init__(self, mesh, cells, edges=None, faces=None, elem=None):
         self.mesh = mesh
         self.cells = np.asarray(cells)
         dim = mesh.dim
@@ -34,12 +34,15 @@ class BoundaryQuadrature:
         if dim == 2:
             t = self.T[:, :, 0]
             n = np.column_stack([t[:, 1], -t[:, 0]])
-            ent = mesh.edge_index(self.cells) if edges is None else edges
-            self.elem = owners(mesh.el2ed, ent)
+            if elem is None:
+                ent = mesh.edge_index(self.cells) if edges is None else edges
+                elem = owners(mesh.el2ed, ent)
         else:
             n = np.cross(self.T[:, :, 0], self.T[:, :, 1])
-            ent = mesh.face_index(self.cells) if faces is None else faces
-            self.elem = owners(mesh.el2fa, ent)
+            if elem is None:
+                ent = mesh.face_index(self.cells) if faces is None else faces
+                elem = owners(mesh.el2fa, ent)
+        self.elem = np.asarray(elem)
         norm = np.linalg.norm(n, axis=1)
         self.meas = norm / factorial(dim - 1)
         n = n / norm[:, None]

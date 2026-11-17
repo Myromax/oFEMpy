@@ -237,6 +237,160 @@ class Geometry:
             finally:
                 gmsh.model.remove()
 
+    @classmethod
+    def from_inp(cls, path: str | Path) -> "Geometry":
+        """Load an Abaqus ``.inp`` file written by Cubit / Trelis (MATLAB ``load_from_inp``).
+
+        Element sets of the ``*ELEMENT`` blocks become parts, ``*SURFACE``
+        side sets become boundaries (Abaqus face numbering on the element
+        node order of the file).  If a part has a section, its material
+        properties are attached as a :class:`~ofempy.materials.Material`
+        with the Abaqus keyword names (``ELASTIC``, ``DENSITY``,
+        ``CONDUCTIVITY``, ``SPECIFIC_HEAT``, ...) and ``name``.
+        """
+        from .io.inp import inp_to_arrays, load
+        from .materials import Material
+
+        data = load(path)
+        co, el, parts, bd = inp_to_arrays(data)
+        dim = co.shape[1]
+        if (dim, el.shape[1]) not in ((2, 3), (3, 4)):
+            raise NotImplementedError(f"{el.shape[1]}-node elements in {dim}D are not supported")
+        geo = cls(dim=dim, type=_TYPE_NAME[dim])
+        geo.co = np.ascontiguousarray(co)
+        geo.el = el.astype(_IDX)
+        for name, idx in parts:
+            mat = None
+            mname = data.sections.get(name)
+            if mname is not None and mname in data.materials:
+                mat = Material(name=mname, **data.materials[mname])
+            geo.parts.append(Part(name, np.sort(idx).astype(_IDX), material=mat))
+        geo.bd = [Boundary(name, cells.astype(_IDX)) for name, cells in bd]
+        geo.prepare_mesh()
+        return geo
+
+    @classmethod
+    def hypercube(cls, x0, extent=1.0, symmetric=False) -> "Geometry":
+        """Unit square / cube ``[x0, x0 + extent]`` split into 2 (4 if ``symmetric``) triangles or 6 tetrahedra.
+
+        Port of ``Geometry.hypercube`` (2D and 3D).  The part is called
+        ``hypercube``, the whole boundary ``boundary``.  Refine with
+        :meth:`uniform_refine`.
+        """
+        x0 = np.asarray(x0, dtype=float).ravel()
+        dim = x0.size
+        ext = np.broadcast_to(np.asarray(extent, dtype=float), (dim,))
+        if np.any(ext <= 0):
+            raise ValueError("the extent must be positive")
+        LL, UR = x0, x0 + ext
+        if dim == 2:
+            if not symmetric:
+                co = [[LL[0], LL[1]], [UR[0], LL[1]], [UR[0], UR[1]], [LL[0], UR[1]]]
+                el = [[0, 1, 3], [1, 2, 3]]
+            else:
+                M = (LL + UR) / 2
+                co = [[LL[0], LL[1]], [UR[0], LL[1]], [UR[0], UR[1]], [LL[0], UR[1]], [M[0], M[1]]]
+                el = [[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]]
+        elif dim == 3:
+            co = [[LL[0], LL[1], LL[2]], [UR[0], LL[1], LL[2]], [UR[0], UR[1], LL[2]], [LL[0], UR[1], LL[2]],
+                  [LL[0], LL[1], UR[2]], [UR[0], LL[1], UR[2]], [UR[0], UR[1], UR[2]], [LL[0], UR[1], UR[2]]]
+            el = [[0, 1, 2, 6], [0, 2, 3, 6], [0, 1, 6, 5], [4, 0, 7, 6], [0, 3, 7, 6], [4, 0, 6, 5]]
+        else:
+            raise NotImplementedError("hypercube is implemented for dim = 2 and 3")
+        geo = cls(dim=dim, type=_TYPE_NAME[dim])
+        geo.co = np.array(co, dtype=float)
+        geo.el = np.array(el, dtype=_IDX)
+        geo.parts = [Part("hypercube", np.arange(len(el), dtype=_IDX))]
+        geo.prepare_mesh()
+        geo.bd = [Boundary("boundary", geo.boundary_cells())]
+        return geo
+
+    def face_elements(self):
+        """The two elements of every face (3D) / edge (2D): (Nfa|Ned, 2), -1 on the boundary."""
+        el2x = self.el2ed if self.dim == 2 else self.el2fa
+        n = self.Ned if self.dim == 2 else self.Nfa
+        flat = el2x.ravel()
+        owner = np.repeat(np.arange(self.Nint), el2x.shape[1])
+        order = np.argsort(flat, kind="stable")
+        f, e = flat[order], owner[order]
+        first = np.searchsorted(f, np.arange(n))
+        second = np.minimum(first + 1, f.size - 1)
+        out = np.column_stack([e[first], np.where(f[second] == np.arange(n), e[second], -1)])
+        out[first + 1 >= f.size, 1] = -1
+        return out
+
+    def boundary_cells(self):
+        """Edges (2D) / faces (3D) that belong to exactly one element, as node tuples."""
+        el2x = self.el2ed if self.dim == 2 else self.el2fa
+        cnt = np.bincount(el2x.ravel(), minlength=self.Ned if self.dim == 2 else self.Nfa)
+        table = self.ed if self.dim == 2 else self.fa
+        return table[cnt == 1].copy()
+
+    def uniform_refine(self):
+        """Red refinement: every triangle into 4, every tetrahedron into 8 (MATLAB ``uniform_refine``).
+
+        New nodes are the edge midpoints (node ``Nco + e`` for edge e).
+        Parts, boundaries and regions of interest are refined along (child
+        k of element e is element ``e + k*Ne``, as in MATLAB).
+        """
+        nco, ne = self.Nco, self.Nint
+        mid = lambda a, b: nco + self.edge_index(np.column_stack([a, b])).astype(np.int64)
+        el = self.el.astype(np.int64)
+        if self.dim == 2:
+            v = [el[:, 0], el[:, 1], el[:, 2], mid(el[:, 0], el[:, 1]), mid(el[:, 1], el[:, 2]),
+                 mid(el[:, 2], el[:, 0])]
+            children = [(0, 3, 5), (3, 1, 4), (5, 4, 2), (3, 4, 5)]
+        else:
+            pairs = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]
+            v = [el[:, 0], el[:, 1], el[:, 2], el[:, 3]] + [mid(el[:, a], el[:, b]) for a, b in pairs]
+            # 4 corner tetrahedra and the inner octahedron split along the
+            # diagonal m02-m13 (columns 5 and 8).  uniform_refine.m used
+            # (m01, m12, m02, m23) as the 6th child, which does not contain
+            # the diagonal and overlaps its neighbours (non-conforming mesh).
+            children = [(0, 4, 5, 6), (4, 1, 7, 8), (5, 7, 2, 9), (6, 8, 9, 3),
+                        (6, 4, 5, 8), (4, 7, 5, 8), (5, 7, 9, 8), (6, 8, 5, 9)]
+        V = np.column_stack(v)
+
+        def refine_cells(cells):
+            cells = np.asarray(cells, dtype=np.int64)
+            if cells.shape[1] == 2:
+                m = mid(cells[:, 0], cells[:, 1])
+                return np.vstack([np.column_stack([cells[:, 0], m]), np.column_stack([m, cells[:, 1]])])
+            if cells.shape[1] == 3:
+                a, b, c = cells.T
+                ab, bc, ca = mid(a, b), mid(b, c), mid(c, a)
+                return np.vstack([np.column_stack(t) for t in ((a, ab, ca), (ab, b, bc), (ca, bc, c), (ab, bc, ca))])
+            return cells  # points
+
+        bd = [(b, refine_cells(b.cells)) for b in self.bd]
+        roi = [(r, refine_cells(r.cells)) for r in self.roi]
+        self.co = np.vstack([self.co, (self.co[self.ed[:, 0]] + self.co[self.ed[:, 1]]) / 2])
+        self.el = np.vstack([V[:, list(c)] for c in children]).astype(_IDX)
+        for p in self.parts:
+            p.elements = np.concatenate([p.elements + k * ne for k in range(len(children))]).astype(_IDX)
+        for b, cells in bd:
+            b.cells = cells.astype(_IDX)
+        for r, cells in roi:
+            r.cells = cells.astype(_IDX)
+        self.ed = self.fa = None
+        self.prepare_mesh()
+        return self
+
+    def show(self, ax=None, **kw):
+        """Plot the mesh with matplotlib (2D: triangles, 3D: edges)."""
+        import matplotlib.pyplot as plt
+
+        if self.dim == 2:
+            ax = ax or plt.gca()
+            return ax.triplot(self.co[:, 0], self.co[:, 1], self.el, **kw)
+        from mpl_toolkits.mplot3d.art3d import Line3DCollection
+
+        if ax is None:
+            ax = plt.figure().add_subplot(projection="3d")
+        ax.add_collection3d(Line3DCollection(self.co[self.ed], linewidths=0.3, **kw))
+        ax.auto_scale_xyz(*[(self.co[:, i].min(), self.co[:, i].max()) for i in range(3)])
+        return ax
+
     # ---------------------------------------------------------- parts lookup
     def _part_index(self, part):
         if isinstance(part, (int, np.integer)):

@@ -266,6 +266,33 @@ class PhysicalProblem:
         ref = np.einsum("eds,es->ed", dphi[g.refTet], ue)
         return np.einsum("eij,ej->ei", g.DinvT, ref)
 
+    def gradu(self, u=None):
+        """Gradient of a nodal (P1) field at the nodes by local least squares (MATLAB ``gradu``).
+
+        For every node a quadratic is fitted to the values at its
+        ``n`` nearest nodes (2D: n = 10, 3D: n = 30, including the node
+        itself) and its gradient evaluated at the node.  The fit is centred
+        at the node, which gives the same polynomial as MATLAB's fit in
+        absolute coordinates but is better conditioned.  Returns (Nco, dim).
+        """
+        from scipy.spatial import cKDTree
+
+        g = self.geometry
+        u = self.vertex_values(u) if u is None or len(u) != g.Nco else np.asarray(u)
+        n = 10 if g.dim == 2 else 30
+        if g.Nco < n:
+            raise ValueError("mesh too coarse to compute the gradient; refine it")
+        _, idx = cKDTree(g.co).query(g.co, k=n)
+        d = g.co[idx] - g.co[:, None, :]  # (Nco, n, dim) centred coordinates
+        if g.dim == 2:
+            x, y = d[..., 0], d[..., 1]
+            A = np.stack([np.ones_like(x), x, y, x * y, x**2, y**2], axis=-1)
+        else:
+            x, y, z = d[..., 0], d[..., 1], d[..., 2]
+            A = np.stack([np.ones_like(x), x, y, z, x * y, x * z, y * z, x**2, y**2, z**2], axis=-1)
+        coef = np.einsum("nij,nj->ni", np.linalg.pinv(A), u[idx])
+        return coef[:, 1:g.dim + 1]
+
     def vertex_values(self, u=None):
         """Values of ``u`` at the mesh vertices (H1 vertex DOFs)."""
         u = self.u if u is None else u

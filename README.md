@@ -97,6 +97,21 @@ Physical groups follow the oFEM naming: `M:` parts, `BD:` boundaries,
   mesh)` interpolates the mode samples like MATLAB (mean of the 10 nearest)
   and sets them with the DirichletEdge projection (MATLAB assigned
   `value . t` to every edge DOF, wrong sign for the Whitney DOFs).
+* `Geometry.from_inp(path)` reads Cubit / Trelis Abaqus files with a pure
+  Python parser (no MEX); side sets become boundaries, the section
+  materials are attached to the parts with the Abaqus property names.
+* `Geometry.hypercube(x0, extent)` and `uniform_refine()` (red
+  refinement).  uniform_refine.m splits the inner octahedron of a
+  tetrahedron with one wrong child, which makes the refined 3D mesh
+  non-conforming; fixed here.
+* `ofempy.tools`: `reconstruct` / `reconstruct_curl` (field and curl at
+  quadrature points; reconstruct.m returns the points with the barycentric
+  coordinates in the wrong order, so its `X` are not where `U` is
+  evaluated), `nodal_recovery` / `nodal_curl_recovery` (any HCurl / HDiv
+  element), `integrate_over_roi`, `PointLocator` / `point_location`,
+  `plot`, `export_points` (replaces the non-working exportAtQuad.m).
+* `PhysicalProblem.gradu` fits the local quadratic centred at the node
+  (same fit as MATLAB, better conditioned).
 * `HCurlElement.evaluate` / `HDivElement.evaluate` return field and
   curl / divergence at reference points of every element (MATLAB `curl`,
   `evaluate`).
@@ -150,6 +165,13 @@ cap.export_vtu("export/2dCapacitor", "U", cell_data={"E": cap.grad_cell()})
   iterations 13/14/19/21/17 (MATLAB 13/14.5/19/20.5/17).
 * Maxwell eigenvalues (MaxwellEigenvalue2D, degree 0–2): identical to
   MATLAB's lobpcgModProj and to a dense eigensolver.
+* `.inp` meshes (CubitPlanarCapacitor2D/3D, CubitChargedSphere): nodes,
+  elements, refTet, Jacobians, parts, side sets and materials identical to
+  load_from_inp.
+* `gradu`: 3D identical (5e-15); 2D identical except at 3 of 669 nodes
+  where the 10th nearest neighbour is a tie that the KD tree breaks
+  differently.  `reconstruct` values, `reconstructCurl`, `nodalRecovery`
+  and `nodalCurlRecovery` agree to 1e-15.
 
 ## Performance
 
@@ -197,4 +219,9 @@ Note: oFEM's MEX reader only reads MSH 2.2; write meshes for MATLAB with
 | `preconditioners/SmoothedAggregationAMG.m`, `HiptmairXu.m`, `AdditiveJacobi.m` | `ofempy/preconditioners/` | done |
 | `solvers/lobpcgModProj.m` | `ofempy/solvers/lobpcg.py` | done |
 | older LOBPCG variants, `MultiLevelV.m`, `pcgTest.m`, Nedelec variants | | not ported |
-| tools (`reconstruct*`, `pointLocation`, `exportAtQuad`, ...), oBEM, `.inp` | | open |
+| `Geometry.m` `load_from_inp`, `hypercube`, `uniform_refine`, `show` | `ofempy/geometry.py`, `ofempy/io/inp.py` | done |
+| `Physical_Problem.gradu` | `ofempy/problem.py` | done |
+| tools `reconstruct*`, `nodal*Recovery`, `matrix*Recovery`, `integrateOverROI`, `pointLocation`, `plot` | `ofempy/tools.py` | done |
+| tools `exportAtQuad` | `tools.export_points` | replaced (MATLAB version cannot run) |
+| tools `shrinkMesh`, `degenTensorTet`; `HCurlElement.el2edges` | | not ported (unfinished; `el2edges` equals `volume_force` with per element values) |
+| `+oBEM/System.m` | | not ported (calls the missing functions `gquts7` / `gqutm9`) |
