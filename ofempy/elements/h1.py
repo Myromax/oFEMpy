@@ -5,7 +5,9 @@ from __future__ import annotations
 import numpy as np
 import sympy as sp
 
+from ..assembly import geometry_factor, ref_tensor_matrices, to_sparse, to_vector
 from ..legendre import LegPoly, t, x
+from ..quadrature import gauss_simplex
 from .base import tabulate
 
 __all__ = ["H1Element"]
@@ -131,3 +133,75 @@ class H1Element:
         """Reference gradients at ``l`` (Nq, dim): shape (2, Nq, dim, Ns)."""
         self._check()
         return np.stack([tabulate(f, l) for f in self._dphi])
+
+    # ---------------------------------------------------------- assembly
+    def assemble_stiffness(self, phys, pIdx, mat):
+        """``S_ij = int mat grad(phi_j) . grad(phi_i)`` over the elements ``pIdx``."""
+        g = phys.geometry
+        w, l = gauss_simplex(self.dim, self.degreeStiff)
+        refTet, dofs, absdet = g.refTet[pIdx], phys.DOFs.el2DOF[pIdx], np.abs(g.detD[pIdx])
+        DinvT = g.DinvT[pIdx]
+        B = self.dphi(l)
+        if callable(mat):
+            elco = g.co[g.el[pIdx]]
+            S = 0
+            for q in range(w.size):
+                d = np.matmul(DinvT, B[refTet, q])
+                S = S + w[q] * np.matmul(d.swapaxes(1, 2), material_times(mat(points(elco, l[q])), d))
+            S = S * absdet[:, None, None]
+        else:
+            S = ref_tensor_matrices(B, w, refTet, geometry_factor(DinvT, mat, absdet))
+        return to_sparse(S, dofs, phys.DOFs.Nd)
+
+    def assemble_mass(self, phys, pIdx, mat):
+        """``M_ij = int mat phi_j phi_i`` over the elements ``pIdx``."""
+        g = phys.geometry
+        w, l = gauss_simplex(self.dim, self.degreeMass)
+        refTet, dofs, absdet = g.refTet[pIdx], phys.DOFs.el2DOF[pIdx], np.abs(g.detD[pIdx])
+        B = self.phi(l)
+        if callable(mat):
+            elco = g.co[g.el[pIdx]]
+            M = 0
+            for q in range(w.size):
+                p = B[refTet, q]
+                M = M + w[q] * np.matmul(p.swapaxes(1, 2), material_times(mat(points(elco, l[q])), p))
+            M = M * absdet[:, None, None]
+        else:
+            M = ref_tensor_matrices(B, w, refTet, geometry_factor(None, mat, absdet))
+        return to_sparse(M, dofs, phys.DOFs.Nd)
+
+    def assemble_damping(self, phys, pIdx, mat):
+        return None
+
+    def volume_force(self, phys, value, pIdx):
+        """``b_i = int value phi_i`` over the elements ``pIdx``."""
+        g = phys.geometry
+        w, l = gauss_simplex(self.dim, self.degreeMass)
+        refTet, dofs, absdet = g.refTet[pIdx], phys.DOFs.el2DOF[pIdx], np.abs(g.detD[pIdx])
+        P = self.phi(l)[:, :, 0, :]  # (2, Nq, Ns)
+        if callable(value):
+            elco = g.co[g.el[pIdx]]
+            F = 0
+            for q in range(w.size):
+                F = F + w[q] * P[refTet, q] * np.asarray(value(points(elco, l[q])), dtype=float).reshape(-1, 1)
+        else:
+            Pw = np.einsum("q,vqi->vi", w, P)[refTet]
+            val = np.asarray(value)
+            F = Pw * (val.reshape(-1, 1) if val.ndim else val)
+        return to_vector(F * absdet[:, None], dofs, phys.DOFs.Nd)
+
+
+def points(elco, lq):
+    """Physical points (Ne, dim) of the reference point ``lq`` (dim,)."""
+    bary = np.concatenate([[1 - lq.sum()], lq])
+    return np.einsum("k,ekd->ed", bary, elco)
+
+
+def material_times(A, P):
+    """Material values ``A`` (scalar, (Ne,), (d,d) or (Ne,d,d)) times basis values ``P`` (Ne, d, Ns)."""
+    A = np.asarray(A)
+    if A.ndim == 0:
+        return A * P
+    if A.ndim == 1 or A.shape[1:] == (1, 1):
+        return A.reshape(-1, 1, 1) * P
+    return np.matmul(A, P)

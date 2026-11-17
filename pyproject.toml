@@ -12,6 +12,7 @@ dependencies = [
     "scipy>=1.11",
     "sympy>=1.12",
     "gmsh>=4.11",
+    "meshio>=5.3",
 ]
 
 [project.optional-dependencies]

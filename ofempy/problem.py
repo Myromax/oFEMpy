@@ -1,0 +1,213 @@
+"""Assembly and solution of a problem, port of ofem_v2.Physical_Problem."""
+
+from __future__ import annotations
+
+import warnings
+
+import numpy as np
+import scipy.sparse as sps
+import scipy.sparse.linalg as spla
+
+from .assembly import is_per_element
+from .boundary import FixedBoundary, MixedBoundary, NaturalBoundary
+
+__all__ = ["PhysicalProblem"]
+
+
+class PhysicalProblem:
+    """Stiffness / mass system of one element type on a geometry.
+
+    Usage follows the MATLAB class::
+
+        phys = PhysicalProblem(fe, mesh, has_stiffness=True, has_mass=False)
+        phys.attach_dof_handler(dofs)
+        mesh.set_material("Paper", Material(epsilon=1e-4))
+        phys.set_para_s("epsilon")
+        phys.set_boundary_condition(Dirichlet(0, "left", mesh))
+        dofs.generate_dofs()
+        phys.assemble()
+        phys.solve()
+
+    After ``assemble``: ``S``, ``M`` (sparse CSR or ``None``), the per
+    part matrices ``SPart``/``MPart`` (sharing memory with ``S``/``M`` when
+    there is only one part), the right hand side ``b`` with the Dirichlet
+    values lifted, and ``u`` holding the Dirichlet values.
+    """
+
+    #: elements per call of the element assembly routines; the element
+    #: matrices, triplets and conversion memory exist only for one chunk
+    assembly_chunk = 1_000_000
+
+    def __init__(self, element, geometry, has_stiffness=True, has_mass=False, has_damping=False):
+        self.element = element
+        self.geometry = geometry
+        self.has_stiffness = bool(has_stiffness)
+        self.has_mass = bool(has_mass)
+        self.has_damping = bool(has_damping)
+        self.paraS = self.paraM = self.paraD = None
+        self.DOFs = None
+        self.S = self.M = self.D = self.M_robin = None
+        self.SPart, self.MPart, self.F = [], [], {}
+        self.b_r, self.M_robinPart = {}, {}
+        self.b = None
+        self.u = np.zeros(geometry.Nco)
+
+    # ------------------------------------------------------------ set up
+    def set_para_s(self, name):
+        self.paraS = name
+
+    def set_para_m(self, name):
+        self.paraM = name
+
+    def attach_dof_handler(self, dofs):
+        self.DOFs = dofs
+
+    def set_boundary_condition(self, bc):
+        self.geometry.bd[bc.index].condition = bc
+
+    @property
+    def conditions(self):
+        return [(i, b.condition) for i, b in enumerate(self.geometry.bd) if b.condition is not None]
+
+    def _parameter(self, part, name):
+        if part.material is None:
+            raise ValueError(f"part {part.name!r} has no material; use mesh.set_material")
+        try:
+            return getattr(part.material, name)
+        except AttributeError:
+            raise AttributeError(f"material of part {part.name!r} has no parameter {name!r}") from None
+
+    def check_boundaries(self, interactive=False):
+        """Resolve boundaries that share nodes.
+
+        Two fixed (Dirichlet) boundaries sharing nodes would add their
+        values twice, so the later one loses the shared entities (or, with
+        ``interactive=True``, the user chooses, like MATLAB's default).
+        Natural and mixed boundaries are left untouched (MATLAB removed
+        shared nodes from whichever came later, which could free a node of
+        a Dirichlet boundary).
+        """
+        fixed = [(i, c) for i, c in self.conditions if isinstance(c, FixedBoundary)]
+        for a in range(len(fixed)):
+            for b in range(a + 1, len(fixed)):
+                ci, cj = fixed[a][1], fixed[b][1]
+                if not ci.shares_entities(cj):
+                    continue
+                keep_first = True
+                if interactive:
+                    while True:
+                        ans = input(f"Boundaries {ci.name!r} and {cj.name!r} share nodes. "
+                                    f"Keep [1] {ci.name} or [2] {cj.name}? ")
+                        if ans.strip() in ("1", "2"):
+                            keep_first = ans.strip() == "1"
+                            break
+                else:
+                    warnings.warn(f"boundaries {ci.name!r} and {cj.name!r} share nodes; "
+                                  f"they keep the values of {ci.name!r}", stacklevel=3)
+                (cj if keep_first else ci).remove_entities(ci if keep_first else cj)
+
+    # ---------------------------------------------------------- assembly
+    def assemble(self, interactive=False):
+        self.check_boundaries(interactive)
+        g, nd = self.geometry, self.DOFs.Nd
+        if self.DOFs.el2DOF is None:
+            raise RuntimeError("call DOFHandler.generate_dofs() before assemble()")
+        self.DOFs.fixed[:] = False
+        self.SPart, self.MPart, self.F = [], [], {}
+        self.S = self.M = self.D = None
+        self.b = np.zeros(nd)
+        self.u = np.zeros(nd)
+
+        def add(total, part):
+            return part if total is None else total + part
+
+        for i, part in enumerate(g.parts):
+            pIdx = part.elements
+            if self.has_stiffness:
+                Si = self._assemble_chunked(self.element.assemble_stiffness, pIdx,
+                                            self._parameter(part, self.paraS))
+                self.SPart.append(Si)
+                self.S = add(self.S, Si)
+            if self.has_mass:
+                Mi = self._assemble_chunked(self.element.assemble_mass, pIdx,
+                                            self._parameter(part, self.paraM))
+                self.MPart.append(Mi)
+                self.M = add(self.M, Mi)
+            if part.force is not None:
+                self.F[i] = part.force.force(self, pIdx)
+                self.b = self.b + self.F[i]
+
+        empty = sps.csr_array((nd, nd))
+        self.S = empty if self.S is None else self.S
+        self.M_robin = None
+        for i, c in self.conditions:
+            if isinstance(c, FixedBoundary):
+                self.u = self.u + c.load_vector(self)
+            elif isinstance(c, NaturalBoundary):
+                self.b = self.b + c.load_vector(self)
+            elif isinstance(c, MixedBoundary):
+                self.b_r[i] = c.load_vector(self)
+                self.b = self.b + self.b_r[i]
+                self.M_robinPart[i] = c.assemble_mass(self)
+                self.M_robin = add(self.M_robin, self.M_robinPart[i])
+
+        if np.any(self.u):
+            # lift the Dirichlet values without forming S+M+D+M_robin
+            for A in (self.S, self.M, self.D, self.M_robin):
+                if A is not None:
+                    self.b = self.b - A @ self.u
+        return self
+
+    def _assemble_chunked(self, fun, pIdx, mat):
+        """``fun(self, pIdx, mat)`` in chunks of ``assembly_chunk`` elements, summed."""
+        n, c = len(pIdx), self.assembly_chunk
+        if n <= c:
+            return fun(self, pIdx, mat)
+        per_element = is_per_element(mat, n)
+        A = None
+        for s in range(0, n, c):
+            k = slice(s, min(s + c, n))
+            Ak = fun(self, pIdx[k], mat[k] if per_element else mat)
+            A = Ak if A is None else A + Ak
+        return A
+
+    # ------------------------------------------------------------- solve
+    def system_matrix(self):
+        """``S + M + D + M_robin`` (the terms that exist)."""
+        A = self.S
+        for B in (self.M, self.D, self.M_robin):
+            if B is not None:
+                A = A + B
+        return A
+
+    def solve(self, matrix=None):
+        """Solve for the free DOFs; ``u`` keeps the Dirichlet values.
+
+        By default only ``S`` is used, as in Physical_Problem.solve; pass
+        ``matrix=phys.system_matrix()`` to include mass and Robin terms.
+        """
+        A = self.S if matrix is None else matrix
+        free = self.DOFs.freeDOFs
+        Aff = A[free][:, free].tocsc()
+        self.u[free] = spla.spsolve(Aff, self.b[free])
+        return self.u
+
+    # -------------------------------------------------------- evaluation
+    def grad_cell(self, u=None):
+        """Gradient of the H1 field ``u`` at each element's centroid (Nint, dim)."""
+        u = self.u if u is None else u
+        g, fe = self.geometry, self.element
+        c = np.full((1, g.dim), 1 / (g.dim + 1))
+        dphi = fe.dphi(c)[:, 0]  # (2, dim, Ns)
+        ue = np.asarray(u)[self.DOFs.el2DOF]  # (Ne, Ns)
+        ref = np.einsum("eds,es->ed", dphi[g.refTet], ue)
+        return np.einsum("eij,ej->ei", g.DinvT, ref)
+
+    def vertex_values(self, u=None):
+        """Values of ``u`` at the mesh vertices (H1 vertex DOFs)."""
+        u = self.u if u is None else u
+        return np.asarray(u)[self.DOFs.n2DOF[:, 0]]
+
+    def export_vtu(self, path, name="u", u=None, cell_data=None):
+        """Export ``u`` at the vertices (plus optional cell fields) to ``.vtu``."""
+        return self.geometry.export_vtu(path, {name: self.vertex_values(u)}, cell_data)

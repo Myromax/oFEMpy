@@ -50,10 +50,47 @@ Physical groups follow the oFEM naming: `M:` parts, `BD:` boundaries,
 * Element bases are evaluated at many points at once: `phi(l)` has shape
   `(2, Nq, 1, Ns)`, `dphi(l)` `(2, Nq, dim, Ns)`, the first axis being the
   `refTet` variant.
+* Functions of space (materials, forces, Dirichlet data) take points as
+  `(N, dim)` arrays and return `(N,)` or `(N, d, d)`.
+* Method names are snake_case (`generate_dofs`, `set_para_s`,
+  `set_boundary_condition`, `grad_cell`, ...).
+* Fixed DOFs are a boolean mask (`DOFHandler.fixed`); `freeDOFs` is
+  derived from it.
+* Boundaries that share nodes: between two Dirichlet boundaries the first
+  keeps them (with a warning, or `assemble(interactive=True)` to choose);
+  natural and Robin boundaries never take nodes from a Dirichlet one.
+* Export writes VTK `.vtu` (ParaView) instead of UCD `.inp`.
 
-Verified against MATLAB: mesh topology, `refTet` and Jacobians on the
-Diffusion2D, Capacitor3D and EddyCurrent `wire` meshes are identical; the H1
-basis (2D/3D, degree 1–4, both variants) agrees to 1e-15.
+## Example: the Capacitor2D example
+
+```python
+from ofempy import *
+
+mesh = Geometry.from_msh("CapacitorExample2d.msh")
+fe = H1Element(2, 1).compute_basis()
+dofs = DOFHandler(mesh); dofs.attach(fe)
+cap = PhysicalProblem(fe, mesh, has_stiffness=True)
+cap.attach_dof_handler(dofs)
+mesh.set_material("Paper", Material(epsilon=1e-4))
+mesh.set_material("Glas", Material(epsilon=5e-4))
+cap.set_para_s("epsilon")
+cap.set_boundary_condition(Dirichlet(0, "left", mesh))
+cap.set_boundary_condition(Dirichlet(5, "right", mesh))
+dofs.generate_dofs()
+cap.assemble()
+cap.solve()
+cap.export_vtu("export/2dCapacitor", "U", cell_data={"E": cap.grad_cell()})
+```
+
+## Verified against MATLAB
+
+* Mesh topology, `refTet` and Jacobians on the Diffusion2D, Capacitor3D and
+  EddyCurrent `wire` meshes are identical (up to the index shift).
+* H1 basis (2D/3D, degree 1–4, both variants) agrees to 1e-15.
+* `el2DOF`, free DOFs, `S`, `b`, `u` and cell gradients agree to rounding
+  for Capacitor2D (P1), Capacitor3D (degree 1–3) and a degree-3 case with
+  function and tensor materials, function and constant volume forces and
+  function Dirichlet data.
 
 ## Status
 
@@ -61,6 +98,11 @@ basis (2D/3D, degree 1–4, both variants) agrees to 1e-15.
 |---|---|---|
 | `tools/gaussSimplex.m` | `ofempy/quadrature.py` | done (orders 1–12) |
 | `tools/LegPoly.m` | `ofempy/legendre.py` | done |
-| `Geometry.m` (msh loading, reorderAC, edges, faces, Jacobians) | `ofempy/geometry.py` | done; `.inp`, `export_UCD`, `hypercube`, `uniform_refine` open |
-| `elements/H1Element.m` (basis) | `ofempy/elements/h1.py` | basis done; assembly open |
-| `DOFHandler`, `Physical_Problem`, boundaries, HCurl/HDiv, solvers, preconditioners | | open |
+| `Geometry.m` (msh loading, reorderAC, edges, faces, Jacobians) | `ofempy/geometry.py` | done; `.inp`, `hypercube`, `uniform_refine` open |
+| `elements/H1Element.m` | `ofempy/elements/h1.py` | done (basis, stiffness, mass, volume force) |
+| `tools/refTensorMatrices.m`, `geometryFactor.m` | `ofempy/assembly.py` | done |
+| `DOFHandler.m` | `ofempy/dofs.py` | done (`AMSDOFs` open) |
+| `Physical_Problem.m` | `ofempy/problem.py` | `assemble` (chunked), `solve`, `gradCell` done; `parabolic_solve`, `gradu` open |
+| `boundary/Dirichlet.m` | `ofempy/boundary/dirichlet.py` | done |
+| `Volume_force.m`, `materials/Material.m` | `ofempy/volume_force.py`, `ofempy/materials.py` | done |
+| Neumann, Robin, HCurl/HDiv, solvers, preconditioners, oBEM | | open |

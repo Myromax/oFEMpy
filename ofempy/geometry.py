@@ -313,8 +313,9 @@ class Geometry:
         else:
             raise NotImplementedError(self.type)
         ed = np.sort(self.el[:, loc].reshape(-1, 2), axis=1)
-        self.ed, ic = np.unique(ed, axis=0, return_inverse=True)
-        self.ed = self.ed.astype(_IDX)
+        # unique rows via int64 keys (same lexicographic order as unique(...,'rows'))
+        keys, ic = np.unique(self._edge_codes(ed), return_inverse=True)
+        self.ed = np.column_stack(np.divmod(keys, self.Nco)).astype(_IDX)
         self.el2ed = ic.reshape(self.Nint, len(loc)).astype(_IDX)
 
     def create_faces(self):
@@ -325,19 +326,97 @@ class Geometry:
         # S1: 1,2,3  S2: 1,2,4  S3: 1,3,4  S4: 2,3,4 (MATLAB numbering)
         loc = [[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]]
         fa = np.sort(self.el[:, loc].reshape(-1, 3), axis=1)
-        self.fa, ic = np.unique(fa, axis=0, return_inverse=True)
-        self.fa = self.fa.astype(_IDX)
+        if self.ed is None:
+            self.create_edges()
+        # key = (edge of the two smallest vertices) * Nco + largest vertex:
+        # lexicographic like the rows, and free of int64 overflow
+        keys = self.edge_index(fa[:, :2]).astype(np.int64) * self.Nco + fa[:, 2]
+        _, first, ic = np.unique(keys, return_index=True, return_inverse=True)
+        self.fa = fa[first].astype(_IDX)
         self.el2fa = ic.reshape(self.Nint, 4).astype(_IDX)
 
     def connect_fa2ed(self):
         """``fa2ed[f]`` = edges (v0,v1), (v1,v2), (v0,v2) of face f."""
-        n = np.int64(self.Nco)
-        codes = self.ed[:, 0].astype(np.int64) * n + self.ed[:, 1]  # sorted, since ed is
-        fa = self.fa.astype(np.int64)
+        fa = self.fa
         pairs = [(0, 1), (1, 2), (0, 2)]
-        self.fa2ed = np.stack(
-            [np.searchsorted(codes, fa[:, a] * n + fa[:, b]) for a, b in pairs], axis=1
-        ).astype(_IDX)
+        self.fa2ed = np.stack([self.edge_index(fa[:, [a, b]]) for a, b in pairs], axis=1).astype(_IDX)
+
+    # ------------------------------------------------------------- lookups
+    @staticmethod
+    def _lookup(table_codes, codes):
+        """Positions of ``codes`` in the sorted array ``table_codes``, -1 if absent."""
+        pos = np.searchsorted(table_codes, codes)
+        pos = np.minimum(pos, table_codes.size - 1)
+        found = table_codes[pos] == codes
+        return np.where(found, pos, -1)
+
+    def _edge_codes(self, pairs):
+        return pairs[:, 0].astype(np.int64) * self.Nco + pairs[:, 1]
+
+    def edge_index(self, pairs):
+        """Edge numbers of node pairs (N, 2) (any vertex order), -1 if not an edge.
+
+        Like ``[~,idx] = ismember(sort(pairs,2), ed, 'rows')`` minus one.
+        """
+        pairs = np.sort(np.asarray(pairs).reshape(-1, 2), axis=1)
+        # ed is sorted lexicographically, hence its codes are increasing
+        return self._lookup(self._edge_codes(self.ed), self._edge_codes(pairs))
+
+    def face_index(self, triples):
+        """Face numbers of node triples (N, 3) (any vertex order), -1 if not a face."""
+        tri = np.sort(np.asarray(triples).reshape(-1, 3), axis=1)
+        # code = (edge of the two smallest vertices) * Nco + largest vertex;
+        # monotone in the lexicographic order of fa and free of int64 overflow
+        def codes(f):
+            e = self.edge_index(f[:, :2])
+            return np.where(e < 0, -1, e.astype(np.int64) * self.Nco + f[:, 2])
+
+        res = self._lookup(codes(self.fa), codes(tri))
+        return np.where(codes(tri) < 0, -1, res)
+
+    # -------------------------------------------------------------- export
+    def export_vtu(self, path, point_data=None, cell_data=None):
+        """Write the mesh and fields to a VTK ``.vtu`` file (ParaView).
+
+        ``point_data``: {name: array (Nco,) or (Nco, k)} at the vertices,
+        ``cell_data``: {name: array (Nint,) or (Nint, k)} per element.
+        The cell field ``part`` holds the part number (1-based, as in the
+        material ids of export_UCD; 0 for elements in no part).
+        Vector fields with 2 components are padded to 3 for ParaView.
+        """
+        import meshio
+
+        path = Path(path)
+        if path.suffix == "":
+            path = path.with_suffix(".vtu")
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+        def pad(a):
+            a = np.asarray(a, dtype=float)
+            if a.ndim == 2 and a.shape[1] == 2:
+                a = np.column_stack([a, np.zeros(a.shape[0])])
+            return a
+
+        pdata = {}
+        for name, val in (point_data or {}).items():
+            val = np.asarray(val)
+            if val.shape[0] < self.Nco:
+                raise ValueError(f"point field {name!r} has {val.shape[0]} values, need {self.Nco}")
+            pdata[name] = pad(val[: self.Nco])
+        part = np.zeros(self.Nint, dtype=np.int32)
+        for i, p in enumerate(self.parts):
+            part[p.elements] = i + 1
+        cdata = {"part": [part]}
+        for name, val in (cell_data or {}).items():
+            val = np.asarray(val)
+            if val.shape[0] != self.Nint:
+                raise ValueError(f"cell field {name!r} has {val.shape[0]} values, need {self.Nint}")
+            cdata[name] = [pad(val)]
+        pts = np.zeros((self.Nco, 3))
+        pts[:, : self.dim] = self.co
+        cell_type = {"tri": "triangle", "tet": "tetra"}[self.type]
+        meshio.Mesh(pts, [(cell_type, self.el)], point_data=pdata, cell_data=cdata).write(path)
+        return path
 
     def jacobian_data(self):
         """Dk = [x1-x0, x2-x0(, x3-x0)], detD = det(Dk), DinvT = Dk^{-T}."""
