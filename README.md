@@ -1,6 +1,8 @@
 # ofempy
 
-Python port of [oFEM](../oFEM) (`source/+ofem_v2`).
+Python port of [oFEM](../oFEM) (`source/+ofem_v2`): H1, H(curl) and H(div)
+finite elements of arbitrary degree on triangles and tetrahedra, boundary
+conditions, time stepping, AMG / Hiptmair-Xu preconditioners and LOBPCG.
 
 ## Setup
 
@@ -10,13 +12,18 @@ python3 -m venv .venv
 .venv/bin/python -m pytest
 ```
 
+Dependencies: numpy, scipy, sympy, gmsh, meshio, pyamg; matplotlib for
+plots (`pip install -e '.[plot]'`).
+
 The PyPI `gmsh` wheel links against `libGLU.so.1`. If `import gmsh` fails
 with `libGLU.so.1: cannot open shared object file`, either install the
 system package (`mesa-libGLU` on Fedora; `rpm-ostree install mesa-libGLU`
 on Atomic/Bazzite), or copy a 64-bit `libGLU.so.1` next to
 `.venv/lib/libgmsh.so*` (the library's runpath includes its own folder).
 
-## Meshes straight from gmsh
+## Meshes
+
+Meshes come straight from the gmsh Python API, without writing a file:
 
 ```python
 import gmsh
@@ -28,95 +35,23 @@ gmsh.model.occ.synchronize()
 gmsh.model.addPhysicalGroup(2, [1], name="M:Domain")
 gmsh.model.addPhysicalGroup(1, [4], name="BD:left")
 gmsh.model.mesh.generate(2)
-mesh = Geometry.from_gmsh()     # reads the current model, no file
+mesh = Geometry.from_gmsh()     # reads the current model
 gmsh.finalize()
-
-mesh = Geometry.from_msh("examples/foo.msh")   # existing files still work
 ```
+
+Files work as well: `Geometry.from_msh(path)` (through gmsh) and
+`Geometry.from_inp(path)` (Cubit / Trelis Abaqus files, pure Python parser:
+side sets become boundaries, section materials are attached to the parts
+with the Abaqus property names).  `Geometry.hypercube(x0, extent)` and
+`uniform_refine()` build structured meshes.
 
 Physical groups follow the oFEM naming: `M:` parts, `BD:` boundaries,
 `ROI:`/`ROI1:`/`ROI2:` regions of interest.
 
-## Differences to the MATLAB code
+oFEM's MEX reader only reads MSH 2.2 (a MSH 4.1 file makes it hang); write
+meshes meant for MATLAB with `gmsh.option.setNumber("Mesh.MshFileVersion", 2.2)`.
 
-* Indices are 0-based: `el`, `ed`, `el2ed`, `fa`, `el2fa`, `fa2ed`, and
-  `refTet` in {0, 1}.
-* Per-element arrays have the element index first: `co` is `(Nco, dim)`,
-  `DinvT`/`Dk` are `(Ne, d, d)`, `detD` is `(Ne,)`.
-* Connectivity is stored as `int32`.
-* `gauss_simplex(dim, order)` returns `(w, l)` with `l` of shape
-  `(Nq, dim)`; in 1D `order` is the polynomial degree (as in 2D/3D), not
-  the number of points.
-* Element bases are evaluated at many points at once: `phi(l)` has shape
-  `(2, Nq, 1, Ns)`, `dphi(l)` `(2, Nq, dim, Ns)`, the first axis being the
-  `refTet` variant.
-* Functions of space (materials, forces, Dirichlet data) take points as
-  `(N, dim)` arrays and return `(N,)` or `(N, d, d)`.
-* Method names are snake_case (`generate_dofs`, `set_para_s`,
-  `set_boundary_condition`, `grad_cell`, ...).
-* Fixed DOFs are a boolean mask (`DOFHandler.fixed`); `freeDOFs` is
-  derived from it.
-* Boundaries that share nodes: between two Dirichlet boundaries the first
-  keeps them (with a warning, or `assemble(interactive=True)` to choose);
-  natural and Robin boundaries never take nodes from a Dirichlet one.
-* Export writes VTK `.vtu` (ParaView) instead of UCD `.inp`.
-* `Neumann(value, name, mesh)` and `Robin(value, alpha, beta, name, mesh)`
-  need no boundary element (`feBd`): they integrate the trace of the volume
-  basis, so any degree works in 2D and 3D.  Data may be constants, `f(X)`
-  or `f(X, n)` with the outer unit normal `n`.
-* `Robin` uses the consistent boundary mass matrix.  MATLAB's Robin.m
-  effectively lumps it (row and column indices coincide); `lumped=True`
-  reproduces that.  Robin.m's 3D face/area and face-edge mismatches are not
-  reproduced.
-* `DirichletEdge(value, name, mesh)` (H(curl)) and `NormalTrace(name, mesh,
-  value=0)` (H(div)) set the trace by an L2 projection onto the boundary
-  DOFs: exact for data in the discrete trace space, any degree, 2D and 3D,
-  constant or function data.  MATLAB's DirichletEdge.m is only correct for
-  zero data (for a constant field it gives Whitney coefficients of the
-  wrong sign and size), NormalTrace.m supports zero only.
-* Solvers and preconditioners (`ofempy.solvers`, `ofempy.preconditioners`)
-  keep MATLAB's memory design: the system matrix and every AMG level are
-  stored as `tril(A)` + `diag(A)` only.  The triangle is kept with a unit
-  diagonal so that both Gauss-Seidel sweeps run in SciPy without copying it.
-  Aggregation uses PyAMG's C++ `standard_aggregation` (the same greedy
-  algorithm; isolated nodes are numbered last).  The AMG damping estimate
-  uses a seeded random start (MATLAB: `rand`).
-* SciPy has no sparse or incomplete Cholesky: `'chol'` uses CHOLMOD if
-  scikit-sparse is installed, else SuperLU; `'ict'` uses ILUT (`spilu`).
-  `AdditiveJacobi.gradient_correction` also offers `solver='amg'`.
-* `HCurlElement.ams` marks the gradient basis functions while building the
-  basis (AMS.m's stencil has the wrong size for the 2D interior functions of
-  degree >= 3); `DOFHandler.ams_dofs` excludes every Dirichlet boundary
-  (AMSDOFs.m only the last one's edges and faces).
-* `lobpcg_mod_proj(X, S, M, n, maxit, tol, Y, dofs, YMY)` (MATLAB argument
-  order without the unused `C`).  The older LOBPCG variants, `MultiLevelV`
-  (unfinished) and `pcgTest` are not ported; SciPy has `lobpcg` and `cg`.
-* `AbsorbingBoundaryCondition(name, mesh, factor)` adds
-  `factor * int (n x u).(n x v)` for any degree in 2D/3D (MATLAB: lowest
-  order on faces in the xy plane only).  `WaveguideInput(u_in, x, name,
-  mesh)` interpolates the mode samples like MATLAB (mean of the 10 nearest)
-  and sets them with the DirichletEdge projection (MATLAB assigned
-  `value . t` to every edge DOF, wrong sign for the Whitney DOFs).
-* `Geometry.from_inp(path)` reads Cubit / Trelis Abaqus files with a pure
-  Python parser (no MEX); side sets become boundaries, the section
-  materials are attached to the parts with the Abaqus property names.
-* `Geometry.hypercube(x0, extent)` and `uniform_refine()` (red
-  refinement).  uniform_refine.m splits the inner octahedron of a
-  tetrahedron with one wrong child, which makes the refined 3D mesh
-  non-conforming; fixed here.
-* `ofempy.tools`: `reconstruct` / `reconstruct_curl` (field and curl at
-  quadrature points; reconstruct.m returns the points with the barycentric
-  coordinates in the wrong order, so its `X` are not where `U` is
-  evaluated), `nodal_recovery` / `nodal_curl_recovery` (any HCurl / HDiv
-  element), `integrate_over_roi`, `PointLocator` / `point_location`,
-  `plot`, `export_points` (replaces the non-working exportAtQuad.m).
-* `PhysicalProblem.gradu` fits the local quadratic centred at the node
-  (same fit as MATLAB, better conditioned).
-* `HCurlElement.evaluate` / `HDivElement.evaluate` return field and
-  curl / divergence at reference points of every element (MATLAB `curl`,
-  `evaluate`).
-
-## Example: the Capacitor2D example
+## Example: Capacitor2D
 
 ```python
 from ofempy import *
@@ -137,25 +72,96 @@ cap.solve()
 cap.export_vtu("export/2dCapacitor", "U", cell_data={"E": cap.grad_cell()})
 ```
 
+## Differences to the MATLAB API
+
+* Indices are 0-based: `el`, `ed`, `el2ed`, `fa`, `el2fa`, `fa2ed`, DOFs,
+  and `refTet` in {0, 1}.
+* Per-element arrays have the element index first: `co` is `(Nco, dim)`,
+  `DinvT`/`Dk` are `(Ne, d, d)`, `detD` is `(Ne,)`; field values are
+  `(Ne, Np, dim)` instead of `dim x Ne x Np`.  Connectivity is `int32`.
+* Functions of space (materials, forces, boundary data) take points as
+  `(N, dim)` arrays and return `(N,)`, `(N, dim)` or `(N, d, d)`; boundary
+  data may also be `f(X, n)` with the outer unit normals `n`.
+* Method names are snake_case (`generate_dofs`, `set_para_s`,
+  `set_boundary_condition`, `grad_cell`, `ams_dofs`, ...).
+* `gauss_simplex(dim, order)` returns `(w, l)` with `l` of shape
+  `(Nq, dim)`; in 1D `order` is the polynomial degree (as in 2D/3D), not
+  the number of points.
+* Element bases are evaluated at many points at once: `phi(l)` is
+  `(2, Nq, 1, Ns)`, `dphi(l)` / `N(l)` `(2, Nq, dim, Ns)`, the first axis
+  being the `refTet` variant.  No precomputed element files are needed;
+  the bases are built with sympy in seconds.
+* Fixed DOFs are a boolean mask (`DOFHandler.fixed`); `freeDOFs` is derived
+  from it.  Between two Dirichlet boundaries that share nodes the first one
+  keeps them (with a warning, or `assemble(interactive=True)` to choose);
+  natural and Robin boundaries never take nodes from a Dirichlet one.
+* Boundary conditions need no boundary element (`feBd`):
+  `Neumann(value, name, mesh)`, `Robin(value, alpha, beta, name, mesh,
+  lumped=False)`, `AbsorbingBoundaryCondition(name, mesh, factor)`,
+  `DirichletEdge(value, name, mesh)`, `NormalTrace(name, mesh, value=0)`
+  (a nonzero normal trace is an extension), `WaveguideInput(u_in, x, name,
+  mesh)`.
+* `lobpcg_mod_proj(X, S, M, n, maxit, tol, Y, dofs, YMY)`: MATLAB argument
+  order without the unused `C`.
+* Export writes VTK `.vtu` (ParaView) instead of UCD `.inp`;
+  `tools.export_points` replaces `exportAtQuad`.
+* `PhysicalProblem.gradu` fits the local quadratic centred at the node
+  (same fit as MATLAB, better conditioned).
+* Solvers and preconditioners keep MATLAB's memory design: the system
+  matrix and every AMG level are stored as `tril(A)` + `diag(A)` only.  The
+  triangle is kept with a unit diagonal so that both Gauss-Seidel sweeps
+  run in SciPy without copying it.  Aggregation uses PyAMG's C++
+  `standard_aggregation` (the same greedy algorithm; isolated nodes are
+  numbered last), the AMG damping estimate a seeded random start.
+* SciPy has no sparse or incomplete Cholesky: `'chol'` uses CHOLMOD if
+  scikit-sparse is installed, else SuperLU; `'ict'` uses ILUT (`spilu`).
+  `AdditiveJacobi.gradient_correction` also offers `solver='amg'`.
+
+## Bugs found in oFEM during the port
+
+The port turned up several bugs in the MATLAB code.  They are fixed in
+oFEM (branch PagedArrays, commits 6c66ea5 and bb123ca), and both versions
+now agree:
+
+| MATLAB | Problem | Fix |
+|---|---|---|
+| `DirichletEdge.m` | only correct for zero data (summed `value . t` per quadrature point without weights, basis or edge length); function data rejected | L2 projection of the tangential trace (`tangentialProjection.m`) |
+| `WaveguideInput.m` | same assignment, wrong sign for the Whitney DOFs | mode interpolation as before, set by the projection |
+| `Robin.m` | equal row and column indices lumped the boundary mass matrix; one point per edge; areas and face edges mixed up in 3D; function values evaluated at the normal | trace integration through the adjacent elements (`traceData.m`, `traceBasis.m`); `bc.lumped = true` reproduces the old matrix |
+| `AbsorbingBoundaryCondition.m` | lowest order on faces in the xy plane only | any degree and face orientation |
+| `HCurlElement.AMS` | 2D interior stencil of the wrong size for degree >= 3 | correct group counts (`S G = 0`) |
+| `DOFHandler.AMSDOFs` | only the last Dirichlet boundary excluded; no higher-order columns without boundary conditions | all fixed boundaries |
+| `Geometry.uniform_refine` | one child of the 3D octahedron split overlaps its neighbours (non-conforming mesh) | `[5,8,6,10]` -> `[5,8,6,9]` |
+| `Geometry.hypercube`, `barycentric_coordinates` | `matrixarray` coordinates broke `jacobiandata`, 3-D transpose, NaN indices: `pointLocation` could not run | double coordinates, `pagemtimes` |
+| `tools/reconstruct.m`, `reconstructCurl.m` | barycentric coordinates of the returned points in the wrong order | fixed; `reconstruct2D.m` (could not run) delegates to `reconstruct` |
+| `tools/matrixCurlRecovery.m` | missing `sign(detD)` | added |
+| `tools/exportAtQuad.m` | undefined variables, invalid header | rewritten (UCD point cloud) |
+
+The oFEM examples give the same results as before, except tempSquare and
+tempCube, which now use the consistent Robin mass matrix.
+
 ## Verified against MATLAB
 
 * Mesh topology, `refTet` and Jacobians on the Diffusion2D, Capacitor3D and
-  EddyCurrent `wire` meshes are identical (up to the index shift).
-* H1 basis (2D/3D, degree 1–4, both variants) agrees to 1e-15.
-* `el2DOF`, free DOFs, `S`, `b`, `u` and cell gradients agree to rounding
-  for Capacitor2D (P1), Capacitor3D (degree 1–3) and a degree-3 case with
-  function and tensor materials, function and constant volume forces and
-  function Dirichlet data.
+  EddyCurrent `wire` meshes are identical (up to the index shift); so are
+  the `.inp` meshes (CubitPlanarCapacitor2D/3D, CubitChargedSphere) incl.
+  parts, side sets and materials.
+* H1, HCurl and HDiv bases (2D/3D, degree 0–4, both variants) agree to
+  1e-14.
+* H1: `el2DOF`, free DOFs, `S`, `b`, `u` and cell gradients agree to
+  rounding for Capacitor2D (P1), Capacitor3D (degree 1–3) and a degree-3
+  case with function and tensor materials, function and constant volume
+  forces and function Dirichlet data.
 * Neumann + time stepping (Diffusion2D, P1) and time stepping at degree 3
   (Heat2D): `S`, `M`, `b` and `u` after 10 implicit Euler steps agree to
-  rounding.  Robin (tempSquare, P1): `S`, `M`, `b` agree; `M_robin` agrees
-  with `lumped=True`.
-* HCurl and HDiv bases (2D/3D, degree 0–3, both variants) agree to 1e-14.
-  `el2DOF`, stiffness (scalar and tensor), mass (function and tensor),
-  constant and function volume forces, the curl load, the velocity term and
-  the free DOFs with PEC / zero normal trace agree to 1e-15 for degree 0–2
-  on the rect, channel and cube_h2 example meshes.
-* `AMS` and `AMSDOFs` are identical for degree 0–2 in 2D and 3D.
+  rounding.  Robin: tempSquare (P1, consistent and lumped) and tempCube
+  (degree 2, 54k DOFs, 20 time steps) agree to 1e-13.
+* HCurl / HDiv: `el2DOF`, stiffness (scalar and tensor), mass (function and
+  tensor), constant and function volume forces, the curl load, the velocity
+  term and the free DOFs agree to 1e-15 for degree 0–2 on the rect, channel
+  and cube_h2 meshes; DirichletEdge with constant and function data to
+  2e-15; `AMS` and `AMSDOFs` identical (also with two Dirichlet
+  boundaries).
 * PEC cube (preconditionerScaling.m, MATLAB's right hand sides), PCG
   iterations for h = 2, 4, 6, 8: none 72/167/244/322 (MATLAB
   72/168/245/322), AdditiveJacobi 31/53/67/86 (same), HX multiplicative
@@ -165,13 +171,10 @@ cap.export_vtu("export/2dCapacitor", "U", cell_data={"E": cap.grad_cell()})
   iterations 13/14/19/21/17 (MATLAB 13/14.5/19/20.5/17).
 * Maxwell eigenvalues (MaxwellEigenvalue2D, degree 0–2): identical to
   MATLAB's lobpcgModProj and to a dense eigensolver.
-* `.inp` meshes (CubitPlanarCapacitor2D/3D, CubitChargedSphere): nodes,
-  elements, refTet, Jacobians, parts, side sets and materials identical to
-  load_from_inp.
 * `gradu`: 3D identical (5e-15); 2D identical except at 3 of 669 nodes
   where the 10th nearest neighbour is a tie that the KD tree breaks
-  differently.  `reconstruct` values, `reconstructCurl`, `nodalRecovery`
-  and `nodalCurlRecovery` agree to 1e-15.
+  differently.  `reconstruct`, `reconstructCurl`, `nodalRecovery` and
+  `nodalCurlRecovery` agree to 1e-15.
 
 ## Performance
 
@@ -194,34 +197,25 @@ Hiptmair-Xu, PEC cube with lowest order H(curl), PCG on S + M to 1e-8:
 
 Python peaks at 3.1 GB for this run (mesh, assembly and HX).
 
-Note: oFEM's MEX reader only reads MSH 2.2; write meshes for MATLAB with
-`gmsh.option.setNumber("Mesh.MshFileVersion", 2.2)`.
-
 ## Status
 
-| MATLAB | Python | |
-|---|---|---|
-| `tools/gaussSimplex.m` | `ofempy/quadrature.py` | done (orders 1–12) |
-| `tools/LegPoly.m` | `ofempy/legendre.py` | done |
-| `Geometry.m` (msh loading, reorderAC, edges, faces, Jacobians) | `ofempy/geometry.py` | done; `.inp`, `hypercube`, `uniform_refine` open |
-| `elements/H1Element.m` | `ofempy/elements/h1.py` | done (basis, stiffness, mass, volume force) |
-| `tools/refTensorMatrices.m`, `geometryFactor.m` | `ofempy/assembly.py` | done |
-| `DOFHandler.m` | `ofempy/dofs.py` | done (`AMSDOFs` open) |
-| `Physical_Problem.m` | `ofempy/problem.py` | `assemble` (chunked), `solve`, `parabolic_solve`, `gradCell` done; `gradu` open |
-| `boundary/Dirichlet.m` | `ofempy/boundary/dirichlet.py` | done |
-| `boundary/Neumann.m`, `boundary/Robin.m` | `ofempy/boundary/natural.py` | done (any degree, 2D/3D) |
-| `Initial_Condition.m` | `ofempy/problem.py` (`InitialCondition`) | done |
-| `Volume_force.m`, `materials/Material.m` | `ofempy/volume_force.py`, `ofempy/materials.py` | done |
-| `elements/HCurlElement.m` | `ofempy/elements/hcurl.py` | done incl. `AMS` (`el2edges` open) |
-| `elements/HDivElement.m` | `ofempy/elements/hdiv.py` | done |
-| `boundary/DirichletEdge.m`, `boundary/NormalTrace.m` | `ofempy/boundary/traces.py` | done (L2 projection) |
-| `AbsorbingBoundaryCondition.m`, `WaveguideInput.m` | `ofempy/boundary/absorbing.py` | done |
-| `preconditioners/SmoothedAggregationAMG.m`, `HiptmairXu.m`, `AdditiveJacobi.m` | `ofempy/preconditioners/` | done |
-| `solvers/lobpcgModProj.m` | `ofempy/solvers/lobpcg.py` | done |
-| older LOBPCG variants, `MultiLevelV.m`, `pcgTest.m`, Nedelec variants | | not ported |
-| `Geometry.m` `load_from_inp`, `hypercube`, `uniform_refine`, `show` | `ofempy/geometry.py`, `ofempy/io/inp.py` | done |
-| `Physical_Problem.gradu` | `ofempy/problem.py` | done |
-| tools `reconstruct*`, `nodal*Recovery`, `matrix*Recovery`, `integrateOverROI`, `pointLocation`, `plot` | `ofempy/tools.py` | done |
-| tools `exportAtQuad` | `tools.export_points` | replaced (MATLAB version cannot run) |
-| tools `shrinkMesh`, `degenTensorTet`; `HCurlElement.el2edges` | | not ported (unfinished; `el2edges` equals `volume_force` with per element values) |
-| `+oBEM/System.m` | | not ported (calls the missing functions `gquts7` / `gqutm9`) |
+| MATLAB | Python |
+|---|---|
+| `Geometry.m` | `ofempy/geometry.py`, `ofempy/io/inp.py` |
+| `DOFHandler.m` | `ofempy/dofs.py` |
+| `Physical_Problem.m`, `Initial_Condition.m`, `Volume_force.m`, `materials/Material.m` | `ofempy/problem.py`, `ofempy/volume_force.py`, `ofempy/materials.py` |
+| `elements/H1Element.m`, `HCurlElement.m`, `HDivElement.m` | `ofempy/elements/` |
+| `tools/gaussSimplex.m`, `LegPoly.m`, `refTensorMatrices.m`, `geometryFactor.m` | `ofempy/quadrature.py`, `ofempy/legendre.py`, `ofempy/assembly.py` |
+| `boundary/*` | `ofempy/boundary/` |
+| `preconditioners/SmoothedAggregationAMG.m`, `HiptmairXu.m`, `AdditiveJacobi.m` | `ofempy/preconditioners/` |
+| `solvers/lobpcgModProj.m` | `ofempy/solvers/lobpcg.py` |
+| `tools/reconstruct*`, `nodal*Recovery`, `matrix*Recovery`, `integrateOverROI`, `pointLocation`, `plot`, `exportAtQuad` | `ofempy/tools.py` |
+
+Not ported:
+
+* `+oBEM` (a working BEM implementation lives in a separate repository).
+* The older LOBPCG variants, `MultiLevelV.m` (unfinished), `pcgTest.m`
+  (SciPy has `lobpcg` and `cg`), the Nedelec variants
+  (`NedelecIngel*.m`, `NedelecZagl*.m`, `*_original.m`), `shrinkMesh.m`
+  and `degenTensorTet.m` (unfinished), and `HCurlElement.el2edges` (equal
+  to `volume_force` with per element values).
