@@ -1,6 +1,7 @@
 from .base import BoundaryCondition, FixedBoundary, MixedBoundary, NaturalBoundary
 from .dirichlet import Dirichlet
 from .natural import Neumann, Robin
+from .traces import DirichletEdge, NormalTrace
 
-__all__ = ["BoundaryCondition", "Dirichlet", "FixedBoundary", "MixedBoundary", "NaturalBoundary",
-           "Neumann", "Robin"]
+__all__ = ["BoundaryCondition", "Dirichlet", "DirichletEdge", "FixedBoundary", "MixedBoundary",
+           "NaturalBoundary", "Neumann", "NormalTrace", "Robin"]

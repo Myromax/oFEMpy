@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import sympy as sp
 
-from ..assembly import geometry_factor, ref_tensor_matrices, to_sparse, to_vector
+from ..assembly import geometry_factor, material_times, points, ref_tensor_matrices, to_sparse, to_vector
 from ..legendre import LegPoly, t, x
 from ..quadrature import gauss_simplex
 from .base import tabulate
@@ -190,18 +190,3 @@ class H1Element:
             F = Pw * (val.reshape(-1, 1) if val.ndim else val)
         return to_vector(F * absdet[:, None], dofs, phys.DOFs.Nd)
 
-
-def points(elco, lq):
-    """Physical points (Ne, dim) of the reference point ``lq`` (dim,)."""
-    bary = np.concatenate([[1 - lq.sum()], lq])
-    return np.einsum("k,ekd->ed", bary, elco)
-
-
-def material_times(A, P):
-    """Material values ``A`` (scalar, (Ne,), (d,d) or (Ne,d,d)) times basis values ``P`` (Ne, d, Ns)."""
-    A = np.asarray(A)
-    if A.ndim == 0:
-        return A * P
-    if A.ndim == 1 or A.shape[1:] == (1, 1):
-        return A.reshape(-1, 1, 1) * P
-    return np.matmul(A, P)

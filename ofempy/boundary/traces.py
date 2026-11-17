@@ -1,0 +1,144 @@
+"""Essential conditions on the traces of vector fields.
+
+``DirichletEdge`` (H(curl): tangential trace) and ``NormalTrace``
+(H(div): normal trace), ports of boundary/DirichletEdge.m and
+boundary/NormalTrace.m.  The prescribed trace is set by the L2 projection
+onto the trace of the boundary DOFs: for each boundary cell the volume
+basis of the adjacent element is evaluated (Piola mapped) and
+
+    sum_j (tr phi_j, tr phi_i)_Gamma c_j = (g, tr phi_i)_Gamma
+
+is solved on the DOFs of the boundary entities.  This is exact for data in
+the discrete trace space (e.g. constant fields) and works for any degree in
+2D and 3D.
+"""
+
+from __future__ import annotations
+
+import inspect
+
+import numpy as np
+import scipy.sparse.linalg as spla
+
+from ..assembly import to_sparse, to_vector
+from .base import FixedBoundary
+from .integration import BoundaryQuadrature
+
+
+class _TraceBoundary(FixedBoundary):
+    """Common projection machinery; subclasses define the trace."""
+
+    ncomp = None  # number of trace components (set per dimension)
+
+    def __init__(self, value, boundary_name, mesh, order=None):
+        super().__init__(value, boundary_name, mesh)
+        self.order = order
+        self.quad = BoundaryQuadrature(mesh, self.cells)
+
+    def _is_zero(self):
+        return not callable(self.value) and not np.any(self.value)
+
+    def _trace(self, phys, X):
+        """Traces of the basis (Nf, Nq, nt, Ns) and of the data (Nf, Nq, nt)."""
+        raise NotImplementedError
+
+    def load_vector(self, phys):
+        dofs = phys.DOFs
+        u = np.zeros(dofs.Nd)
+        bd = dofs.entity_dofs(edges=self.edges, faces=self.faces)
+        if not self._is_zero() and bd.size:
+            fe, q = phys.element, self.quad
+            order = self.order
+            if order is None:
+                order = 2 * max(fe.degree, 1) + (2 if callable(self.value) else 0)
+            w, X = q.rule(order)
+            T, G = self._trace(phys, X)
+            jw = w[None, :] * q.jac[:, None]  # (Nf, Nq)
+            Me = np.einsum("fq,fqcs,fqct->fst", jw, T, T)
+            Fe = np.einsum("fq,fqc,fqcs->fs", jw, G, T)
+            el2DOF = dofs.el2DOF[q.elem]
+            M = to_sparse(Me, el2DOF, dofs.Nd)[bd][:, bd]
+            b = to_vector(Fe, el2DOF, dofs.Nd)[bd]
+            u[bd] = spla.spsolve(M.tocsc(), b)
+        dofs.reduce_dofs(self)
+        self.u = u
+        return u
+
+    def _data(self, X):
+        """Data at ``X`` (Nf, Nq, dim): (Nf, Nq) + value shape for constants, else g(X) / g(X, n)."""
+        nf, nq, dim = X.shape
+        if not callable(self.value):
+            val = np.asarray(self.value, dtype=float)
+            return np.broadcast_to(val, (nf, nq) + val.shape)
+        pts = X.reshape(-1, dim)
+        try:
+            nargs = len(inspect.signature(self.value).parameters)
+        except (TypeError, ValueError):
+            nargs = 1
+        if nargs >= 2:
+            v = self.value(pts, np.repeat(self.quad.normal, nq, axis=0))
+        else:
+            v = self.value(pts)
+        v = np.asarray(v, dtype=float)
+        return v.reshape((nf, nq) + v.shape[1:])
+
+
+class DirichletEdge(_TraceBoundary):
+    """Prescribed tangential trace ``n x u = n x g`` of an H(curl) field.
+
+    ``value`` is a constant vector (dim,), 0, or a function ``g(X)`` /
+    ``g(X, n)`` of the points (N, dim) returning (N, dim).  The DOFs of the
+    boundary edges (and faces in 3D) are fixed.
+
+    DirichletEdge.m is only correct for zero data (it summed value . t once
+    per quadrature point without weights, basis or edge length); the
+    projection here is exact for data in the discrete trace space.
+    """
+
+    def __init__(self, value, boundary_name, mesh, order=None):
+        if not callable(value) and np.ndim(value) == 0 and value != 0:
+            raise ValueError("DirichletEdge needs a vector value (or 0, or a function)")
+        super().__init__(value, boundary_name, mesh, order)
+        self.nodes = np.zeros(0, dtype=np.int64)
+
+    def _trace(self, phys, X):
+        g, q = phys.geometry, self.quad
+        e = q.elem
+        phi = np.einsum("fij,fqjs->fqis", g.DinvT[e], q.reference_basis(phys.element.N, X))
+        data = self._data(X)
+        n = q.normal[:, None, :]  # (Nf, 1, dim)
+        if g.dim == 2:
+            tan = np.stack([-n[..., 1], n[..., 0]], axis=-1)  # (Nf, 1, 2)
+            T = np.einsum("fqd,fqds->fqs", np.broadcast_to(tan, X.shape), phi)[:, :, None, :]
+            G = np.einsum("fqd,fqd->fq", np.broadcast_to(tan, X.shape), data)[:, :, None]
+        else:
+            nn = np.broadcast_to(n, X.shape)
+            T = phi - nn[..., None] * np.einsum("fqd,fqds->fqs", nn, phi)[:, :, None, :]
+            G = data - nn * np.einsum("fqd,fqd->fq", nn, data)[..., None]
+        return T, G
+
+
+class NormalTrace(_TraceBoundary):
+    """Prescribed normal trace ``u . n = g`` of an H(div) field.
+
+    MATLAB's ``NormalTrace(name, mesh)`` fixes it to zero; ``value`` (a
+    constant or ``g(X)`` / ``g(X, n)`` returning (N,)) is an extension.
+    ``n`` is the outer normal of the element adjacent to each boundary cell.
+    The DOFs of the boundary edges (2D) or faces (3D) are fixed.
+    """
+
+    def __init__(self, boundary_name, mesh, value=0.0, order=None):
+        super().__init__(value, boundary_name, mesh, order)
+        if mesh.dim == 3:
+            self.edges = np.zeros(0, dtype=np.int64)  # H(div) in 3D has face DOFs only
+        self.nodes = np.zeros(0, dtype=np.int64)
+
+    def _trace(self, phys, X):
+        g, q = phys.geometry, self.quad
+        e = q.elem
+        phi = np.einsum("fij,fqjs->fqis", g.Dk[e], q.reference_basis(phys.element.N, X))
+        phi = phi / g.detD[e][:, None, None, None]
+        nn = np.broadcast_to(q.normal[:, None, :], X.shape)
+        T = np.einsum("fqd,fqds->fqs", nn, phi)[:, :, None, :]
+        G = np.broadcast_to(self._data(X), X.shape[:2])[:, :, None]
+        return T, G

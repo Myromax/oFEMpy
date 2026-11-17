@@ -68,6 +68,15 @@ Physical groups follow the oFEM naming: `M:` parts, `BD:` boundaries,
   effectively lumps it (row and column indices coincide); `lumped=True`
   reproduces that.  Robin.m's 3D face/area and face-edge mismatches are not
   reproduced.
+* `DirichletEdge(value, name, mesh)` (H(curl)) and `NormalTrace(name, mesh,
+  value=0)` (H(div)) set the trace by an L2 projection onto the boundary
+  DOFs: exact for data in the discrete trace space, any degree, 2D and 3D,
+  constant or function data.  MATLAB's DirichletEdge.m is only correct for
+  zero data (for a constant field it gives Whitney coefficients of the
+  wrong sign and size), NormalTrace.m supports zero only.
+* `HCurlElement.evaluate` / `HDivElement.evaluate` return field and
+  curl / divergence at reference points of every element (MATLAB `curl`,
+  `evaluate`).
 
 ## Example: the Capacitor2D example
 
@@ -103,6 +112,11 @@ cap.export_vtu("export/2dCapacitor", "U", cell_data={"E": cap.grad_cell()})
   (Heat2D): `S`, `M`, `b` and `u` after 10 implicit Euler steps agree to
   rounding.  Robin (tempSquare, P1): `S`, `M`, `b` agree; `M_robin` agrees
   with `lumped=True`.
+* HCurl and HDiv bases (2D/3D, degree 0–3, both variants) agree to 1e-14.
+  `el2DOF`, stiffness (scalar and tensor), mass (function and tensor),
+  constant and function volume forces, the curl load, the velocity term and
+  the free DOFs with PEC / zero normal trace agree to 1e-15 for degree 0–2
+  on the rect, channel and cube_h2 example meshes.
 
 ## Performance
 
@@ -133,4 +147,8 @@ Note: oFEM's MEX reader only reads MSH 2.2; write meshes for MATLAB with
 | `boundary/Neumann.m`, `boundary/Robin.m` | `ofempy/boundary/natural.py` | done (any degree, 2D/3D) |
 | `Initial_Condition.m` | `ofempy/problem.py` (`InitialCondition`) | done |
 | `Volume_force.m`, `materials/Material.m` | `ofempy/volume_force.py`, `ofempy/materials.py` | done |
-| HCurl/HDiv, other boundaries, solvers, preconditioners, oBEM | | open |
+| `elements/HCurlElement.m` | `ofempy/elements/hcurl.py` | done (`AMS`, `el2edges` open) |
+| `elements/HDivElement.m` | `ofempy/elements/hdiv.py` | done |
+| `boundary/DirichletEdge.m`, `boundary/NormalTrace.m` | `ofempy/boundary/traces.py` | done (L2 projection) |
+| `AbsorbingBoundaryCondition.m`, `WaveguideInput.m`, Nedelec variants | | open (unused by the examples) |
+| solvers, preconditioners, tools (`reconstruct*`, `pointLocation`), oBEM | | open |

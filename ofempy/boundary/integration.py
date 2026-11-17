@@ -62,12 +62,20 @@ class BoundaryQuadrature:
         Returns the values (Nf, Nq, Ns); the matching global DOFs are
         ``el2DOF[self.elem]``.
         """
-        g = self.mesh
-        e = self.elem
+        return self.reference_basis(fe.phi, X)[:, :, 0, :]
+
+    def reference_points(self, X):
+        """Reference coordinates (Nf, Nq, dim) of ``X`` in the adjacent elements."""
+        g, e = self.mesh, self.elem
+        return np.einsum("fji,fqj->fqi", g.DinvT[e], X - g.co[g.el[e, 0]][:, None, :])
+
+    def reference_basis(self, fun, X):
+        """``fun(l)`` (2, Nq, nc, Ns) of the adjacent elements at ``X``: (Nf, Nq, nc, Ns)."""
         nf, nq, dim = X.shape
-        y = np.einsum("fji,fqj->fqi", g.DinvT[e], X - g.co[g.el[e, 0]][:, None, :])
-        P = fe.phi(y.reshape(-1, dim))[:, :, 0, :].reshape(2, nf, nq, -1)
-        return np.take_along_axis(P, g.refTet[e].astype(np.intp)[None, :, None, None], axis=0)[0]
+        P = fun(self.reference_points(X).reshape(-1, dim))
+        P = P.reshape((2, nf, nq) + P.shape[2:])
+        variant = self.mesh.refTet[self.elem].astype(np.intp)
+        return np.take_along_axis(P, variant[None, :, None, None, None], axis=0)[0]
 
     def evaluate(self, value, X):
         """Values of ``value`` at ``X`` (Nf, Nq, dim): constant, f(X) or f(X, n)."""

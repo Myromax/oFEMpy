@@ -7,7 +7,7 @@ import pytest
 
 from ofempy import (Dirichlet, DOFHandler, Geometry, H1Element, Material,
                     PhysicalProblem, VolumeForce)
-from ofempy.elements.h1 import points
+from ofempy.assembly import points
 
 
 def _mesh(dim, h):

@@ -9,14 +9,15 @@ Conventions that differ from the MATLAB version:
   functions of space take points as ``(N, dim)`` arrays.
 """
 
-from .boundary import Dirichlet, Neumann, Robin
+from .boundary import Dirichlet, DirichletEdge, Neumann, NormalTrace, Robin
 from .dofs import DOFHandler
-from .elements import H1Element
+from .elements import H1Element, HCurlElement, HDivElement
 from .geometry import Boundary, Geometry, Part
 from .materials import Material
 from .problem import InitialCondition, PhysicalProblem
 from .quadrature import gauss_simplex
 from .volume_force import VolumeForce
 
-__all__ = ["Boundary", "DOFHandler", "Dirichlet", "Geometry", "H1Element", "InitialCondition",
-           "Material", "Neumann", "Part", "PhysicalProblem", "Robin", "VolumeForce", "gauss_simplex"]
+__all__ = ["Boundary", "DOFHandler", "Dirichlet", "DirichletEdge", "Geometry", "H1Element", "HCurlElement",
+           "HDivElement", "InitialCondition", "Material", "Neumann", "NormalTrace", "Part", "PhysicalProblem",
+           "Robin", "VolumeForce", "gauss_simplex"]

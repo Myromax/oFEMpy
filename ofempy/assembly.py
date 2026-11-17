@@ -9,7 +9,8 @@ from __future__ import annotations
 import numpy as np
 import scipy.sparse as sps
 
-__all__ = ["geometry_factor", "ref_tensor_matrices", "to_sparse", "to_vector", "is_per_element"]
+__all__ = ["geometry_factor", "is_per_element", "material_times", "points", "ref_tensor_matrices",
+           "to_sparse", "to_vector"]
 
 
 def is_per_element(mat, n):
@@ -88,3 +89,19 @@ def to_sparse(Me, dofs, nd):
 def to_vector(Fe, dofs, nd):
     """Vector from element vectors ``Fe`` (Ne, Ns) and ``dofs`` (Ne, Ns)."""
     return np.bincount(dofs.ravel(), weights=Fe.ravel(), minlength=nd)
+
+
+def points(elco, lq):
+    """Physical points (Ne, dim) of the reference point ``lq`` (dim,)."""
+    bary = np.concatenate([[1 - lq.sum()], lq])
+    return np.einsum("k,ekd->ed", bary, elco)
+
+
+def material_times(A, P):
+    """Material values ``A`` (scalar, (Ne,), (d,d) or (Ne,d,d)) times basis values ``P`` (Ne, d, Ns)."""
+    A = np.asarray(A)
+    if A.ndim == 0:
+        return A * P
+    if A.ndim == 1 or A.shape[1:] == (1, 1):
+        return A.reshape(-1, 1, 1) * P
+    return np.matmul(A, P)
