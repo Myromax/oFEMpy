@@ -60,6 +60,14 @@ Physical groups follow the oFEM naming: `M:` parts, `BD:` boundaries,
   keeps them (with a warning, or `assemble(interactive=True)` to choose);
   natural and Robin boundaries never take nodes from a Dirichlet one.
 * Export writes VTK `.vtu` (ParaView) instead of UCD `.inp`.
+* `Neumann(value, name, mesh)` and `Robin(value, alpha, beta, name, mesh)`
+  need no boundary element (`feBd`): they integrate the trace of the volume
+  basis, so any degree works in 2D and 3D.  Data may be constants, `f(X)`
+  or `f(X, n)` with the outer unit normal `n`.
+* `Robin` uses the consistent boundary mass matrix.  MATLAB's Robin.m
+  effectively lumps it (row and column indices coincide); `lumped=True`
+  reproduces that.  Robin.m's 3D face/area and face-edge mismatches are not
+  reproduced.
 
 ## Example: the Capacitor2D example
 
@@ -91,6 +99,24 @@ cap.export_vtu("export/2dCapacitor", "U", cell_data={"E": cap.grad_cell()})
   for Capacitor2D (P1), Capacitor3D (degree 1–3) and a degree-3 case with
   function and tensor materials, function and constant volume forces and
   function Dirichlet data.
+* Neumann + time stepping (Diffusion2D, P1) and time stepping at degree 3
+  (Heat2D): `S`, `M`, `b` and `u` after 10 implicit Euler steps agree to
+  rounding.  Robin (tempSquare, P1): `S`, `M`, `b` agree; `M_robin` agrees
+  with `lumped=True`.
+
+## Performance
+
+Unit cube, 560,380 tetrahedra, one process per run (MATLAB R2026a):
+
+| Stage | MATLAB | Python |
+|---|---|---|
+| Load mesh (`load_from_msh` / `from_msh`) | 2.9 s | 1.5 s |
+| DOF numbering, degree 1 / 2 | 0.02 s / 0.05 s | 0.00 s / 0.02 s |
+| Assemble S + M, degree 1 (98k DOFs) | 0.7 s | 0.6 s |
+| Assemble S + M, degree 2 (774k DOFs) | 5.9 s | 3.7 s |
+
+Note: oFEM's MEX reader only reads MSH 2.2; write meshes for MATLAB with
+`gmsh.option.setNumber("Mesh.MshFileVersion", 2.2)`.
 
 ## Status
 
@@ -102,7 +128,9 @@ cap.export_vtu("export/2dCapacitor", "U", cell_data={"E": cap.grad_cell()})
 | `elements/H1Element.m` | `ofempy/elements/h1.py` | done (basis, stiffness, mass, volume force) |
 | `tools/refTensorMatrices.m`, `geometryFactor.m` | `ofempy/assembly.py` | done |
 | `DOFHandler.m` | `ofempy/dofs.py` | done (`AMSDOFs` open) |
-| `Physical_Problem.m` | `ofempy/problem.py` | `assemble` (chunked), `solve`, `gradCell` done; `parabolic_solve`, `gradu` open |
+| `Physical_Problem.m` | `ofempy/problem.py` | `assemble` (chunked), `solve`, `parabolic_solve`, `gradCell` done; `gradu` open |
 | `boundary/Dirichlet.m` | `ofempy/boundary/dirichlet.py` | done |
+| `boundary/Neumann.m`, `boundary/Robin.m` | `ofempy/boundary/natural.py` | done (any degree, 2D/3D) |
+| `Initial_Condition.m` | `ofempy/problem.py` (`InitialCondition`) | done |
 | `Volume_force.m`, `materials/Material.m` | `ofempy/volume_force.py`, `ofempy/materials.py` | done |
-| Neumann, Robin, HCurl/HDiv, solvers, preconditioners, oBEM | | open |
+| HCurl/HDiv, other boundaries, solvers, preconditioners, oBEM | | open |

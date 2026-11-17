@@ -11,7 +11,14 @@ import scipy.sparse.linalg as spla
 from .assembly import is_per_element
 from .boundary import FixedBoundary, MixedBoundary, NaturalBoundary
 
-__all__ = ["PhysicalProblem"]
+__all__ = ["InitialCondition", "PhysicalProblem"]
+
+
+class InitialCondition:
+    """Initial value for :meth:`PhysicalProblem.parabolic_solve` (Initial_Condition.m)."""
+
+    def __init__(self, value):
+        self.value = value
 
 
 class PhysicalProblem:
@@ -190,6 +197,62 @@ class PhysicalProblem:
         free = self.DOFs.freeDOFs
         Aff = A[free][:, free].tocsc()
         self.u[free] = spla.spsolve(Aff, self.b[free])
+        return self.u
+
+    def parabolic_solve(self, init, timesteps, dt, folder=None, file="step", name="T", callback=None):
+        """Implicit Euler for ``M du/dt + (S + M_robin) u = b``.
+
+        The Dirichlet values set by ``assemble`` are kept constant in time.
+        ``init`` is an :class:`InitialCondition` (or its value): a constant
+        (for H1 only the vertex DOFs are set, which represents a constant
+        exactly in the hierarchical basis) or a full DOF vector.
+
+        If ``folder`` is given, ``u`` is exported after every step to
+        ``folder/<file><i>.vtu`` (i = 0 is the initial value).  MATLAB
+        prefixed the folder with ``pwd``; here a relative folder is relative
+        to the working directory anyway.  ``callback(i, t, u)`` is called
+        after every step.  Returns the final ``u``.
+        """
+        if self.M is None:
+            raise RuntimeError("parabolic_solve needs a mass matrix (has_mass=True)")
+        free = self.DOFs.freeDOFs
+        # Dirichlet values and the right hand side without the lifting
+        # -(S+M+D+M_robin) uD that assemble subtracted
+        uD = self.u.copy()
+        uD[free] = 0
+        bNat = self.b + self.system_matrix() @ uD
+
+        value = getattr(init, "value", init)
+        u = uD.copy()
+        if np.isscalar(value):
+            if self.DOFs.n2DOF is not None:
+                vertex = np.zeros(u.size, dtype=bool)
+                vertex[self.DOFs.n2DOF.ravel()] = True
+                u[vertex & ~self.DOFs.fixed] = value
+            else:
+                u[free] = value
+        else:
+            u[free] = np.asarray(value)[free]
+        self.u = u
+
+        Mdt = self.M / dt
+        A = self.S + Mdt if self.M_robin is None else self.S + Mdt + self.M_robin
+        lu = spla.splu(A[free][:, free].tocsc())
+        rhs_fixed = bNat - A @ uD
+
+        def output(i):
+            if folder is not None:
+                self.export_vtu(f"{folder}/{file}{i}", name)
+            if callback is not None:
+                callback(i, i * dt, self.u)
+
+        output(0)
+        for i in range(1, timesteps + 1):
+            rhs = rhs_fixed + Mdt @ self.u
+            u = uD.copy()
+            u[free] = lu.solve(rhs[free])
+            self.u = u
+            output(i)
         return self.u
 
     # -------------------------------------------------------- evaluation
