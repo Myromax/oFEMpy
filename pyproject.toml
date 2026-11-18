@@ -34,3 +34,5 @@ include = ["ofempy*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "-m 'not examples'"
+markers = ["examples: run the example scripts (slow; pytest -m examples)"]

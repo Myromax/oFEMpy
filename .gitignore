@@ -6,3 +6,7 @@ __pycache__/
 .pytest_cache/
 build/
 dist/
+# example output and data that is not part of the repository
+examples/**/export*/
+examples/**/*.png
+examples/HCurl/QuasiStatic/Coil/Coil.brep

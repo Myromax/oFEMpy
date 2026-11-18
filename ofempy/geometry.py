@@ -238,6 +238,32 @@ class Geometry:
                 gmsh.model.remove()
 
     @classmethod
+    def from_geo(cls, path: str | Path, dim: int | None = None, **numbers) -> "Geometry":
+        """Mesh a gmsh ``.geo`` file through the API (no ``.msh`` file is written).
+
+        ``numbers`` set parser variables before the file is read, like
+        ``gmsh -setnumber name value`` (they override ``DefineConstant``
+        defaults).  ``dim`` defaults to the dimension of the model.  Merged
+        files (e.g. ``Merge "part.brep"``) are found relative to the
+        ``.geo`` file.
+        """
+        path = Path(path)
+        if path.suffix == "":
+            path = path.with_suffix(".geo")
+        if not path.is_file():
+            raise FileNotFoundError(f'geo-file "{path}" not found')
+        with _gmsh_session() as gmsh:
+            for name, value in numbers.items():
+                gmsh.parser.setNumber(name, [float(value)])
+            gmsh.open(str(path))
+            try:
+                d = gmsh.model.getDimension() if dim is None else dim
+                gmsh.model.mesh.generate(d)
+                return cls.from_gmsh(d)
+            finally:
+                gmsh.model.remove()
+
+    @classmethod
     def from_inp(cls, path: str | Path) -> "Geometry":
         """Load an Abaqus ``.inp`` file written by Cubit / Trelis (MATLAB ``load_from_inp``).
 

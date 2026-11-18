@@ -74,6 +74,12 @@ cap.solve()
 cap.export_vtu("export/2dCapacitor", "U", cell_data={"E": cap.grad_cell()})
 ```
 
+## Examples
+
+[examples/](examples/README.md) contains ports of all oFEM examples (H1,
+H(curl), H(div), tools).  They are not part of the package; the fast ones
+run with `pytest -m examples`.
+
 ## Differences to the MATLAB API
 
 * Indices are 0-based: `el`, `ed`, `el2ed`, `fa`, `el2fa`, `fa2ed`, DOFs,

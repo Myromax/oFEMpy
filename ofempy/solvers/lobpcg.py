@@ -28,7 +28,9 @@ def lobpcg_mod_proj(X, S, M, n, maxit, tol, Y, dofs, YMY=None, preconditioner="c
     columns are removed); ``dofs``: free DOFs; ``YMY = Y^T M Y`` (computed
     if None).  ``preconditioner``: ``'chol'`` (exact solve with S + M) or
     ``'ict'`` (one application of an incomplete factorisation of S + M,
-    ILU here as SciPy has no incomplete Cholesky).
+    ILU here as SciPy has no incomplete Cholesky), or a callable applying an
+    approximation of (S + M)^-1 on the free DOFs to a block of vectors, e.g.
+    ``HiptmairXu.from_problem(phys, S + M).apply`` for large problems.
 
     Returns ``X`` (M-orthonormal Ritz vectors on the free DOFs), the Ritz
     values ``l`` (m,), the backward errors ``Wn`` (maxit, m) and the Ritz
@@ -67,13 +69,15 @@ def lobpcg_mod_proj(X, S, M, n, maxit, tol, Y, dofs, YMY=None, preconditioner="c
 
     dYMY = spd_factor(symmetrize(YMY))
     project = lambda U: U - Y @ dYMY.solve(MY @ U)
-    if preconditioner.lower() == "chol":
+    if callable(preconditioner):
+        precond = preconditioner
+    elif preconditioner.lower() == "chol":
         dSM = spd_factor(symmetrize(S + M))
         precond = dSM.solve
     elif preconditioner.lower() in ("ict", "ilu"):
         precond = ilu_factor(symmetrize(S + M), drop_tol).solve
     else:
-        raise ValueError("preconditioner must be 'chol' or 'ict'")
+        raise ValueError("preconditioner must be 'chol', 'ict' or a callable")
 
     # norm estimates for the backward error (only scale the tolerance)
     NS = abs(spla.eigsh(S, k=1, which="LM", tol=1e-4, return_eigenvectors=False)[0])

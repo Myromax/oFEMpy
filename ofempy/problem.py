@@ -187,16 +187,32 @@ class PhysicalProblem:
                 A = A + B
         return A
 
-    def solve(self, matrix=None):
+    def solve(self, matrix=None, method="direct", tol=1e-10, maxiter=5000):
         """Solve for the free DOFs; ``u`` keeps the Dirichlet values.
 
         By default only ``S`` is used, as in Physical_Problem.solve; pass
         ``matrix=phys.system_matrix()`` to include mass and Robin terms.
+
+        ``method``: ``"direct"`` (SuperLU) or ``"cg"`` (conjugate gradients
+        with smoothed aggregation AMG, for symmetric positive definite
+        systems; much less memory than the direct solver for large 3D and
+        higher order problems).  ``tol`` and ``maxiter`` apply to CG.
         """
         A = self.S if matrix is None else matrix
         free = self.DOFs.freeDOFs
-        Aff = A[free][:, free].tocsc()
-        self.u[free] = spla.spsolve(Aff, self.b[free])
+        Aff = A[free][:, free]
+        if method == "direct":
+            self.u[free] = spla.spsolve(Aff.tocsc(), self.b[free])
+        elif method == "cg":
+            from .preconditioners import SmoothedAggregationAMG
+
+            amg = SmoothedAggregationAMG(Aff)
+            x, info = spla.cg(Aff.tocsr(), self.b[free], rtol=tol, maxiter=maxiter, M=amg.aslinearoperator())
+            if info != 0:
+                warnings.warn(f"cg did not converge (info {info})", stacklevel=2)
+            self.u[free] = x
+        else:
+            raise ValueError("method must be 'direct' or 'cg'")
         return self.u
 
     def parabolic_solve(self, init, timesteps, dt, folder=None, file="step", name="T", callback=None):

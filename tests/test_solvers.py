@@ -301,3 +301,15 @@ def test_waveguide_input_constant_mode():
     np.testing.assert_allclose(ph.u, ref.u, atol=1e-12)
     with pytest.raises(ValueError):
         WaveguideInput(u_in, pts, "PEC", mesh(2, 0.4))
+
+
+def test_lobpcg_with_hiptmair_xu_preconditioner():
+    g = mesh(3, 0.6, size=np.pi)
+    ph = hcurl_problem(g, 1)
+    Y = sps.csc_array(ph.element.ams(ph))[:, ph.DOFs.ams_dofs(ph)]
+    hx = HiptmairXu.from_problem(ph, (ph.S + ph.M).tocsr())
+    X0 = np.random.default_rng(0).standard_normal((ph.DOFs.Nd, 8))
+    _, l_hx, _, _ = lobpcg_mod_proj(X0, ph.S, ph.M, 4, 200, 1e-8, Y, ph.DOFs.freeDOFs,
+                                    preconditioner=hx.apply, verbose=False)
+    _, l_ch, _, _ = lobpcg_mod_proj(X0, ph.S, ph.M, 4, 200, 1e-8, Y, ph.DOFs.freeDOFs, verbose=False)
+    np.testing.assert_allclose(l_hx[:4], l_ch[:4], rtol=1e-6)
