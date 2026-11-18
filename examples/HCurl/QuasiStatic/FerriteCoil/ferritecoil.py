@@ -20,6 +20,7 @@ import scipy.sparse.linalg as spla
 
 from ofempy import (Dirichlet, DirichletEdge, DOFHandler, Geometry, H1Element, HCurlElement, Material,
                     PhysicalProblem, VolumeForce, tools)
+from ofempy.linalg import blas_threads
 from ofempy.preconditioners import HiptmairXu
 
 HERE = Path(__file__).resolve().parent
@@ -93,9 +94,10 @@ def solve_coil(mesh, materials, ports, conductors, omega, export_dir, pec=(), to
         Af = (S + 1j * omega * M).tocsr()[free][:, free]
         hx = HiptmairXu.from_problem(vp, (S + omega * M).tocsr())
         it = [0]
-        x, info = spla.bicgstab(Af, b[free].astype(complex), rtol=tol, maxiter=3000,
-                                M=spla.LinearOperator(Af.shape, matvec=hx.apply, dtype=complex),
-                                callback=lambda _: it.__setitem__(0, it[0] + 1))
+        with blas_threads():  # one BLAS thread: idle ones slow down the sparse kernels
+            x, info = spla.bicgstab(Af, b[free].astype(complex), rtol=tol, maxiter=3000,
+                                    M=spla.LinearOperator(Af.shape, matvec=hx.apply, dtype=complex),
+                                    callback=lambda _: it.__setitem__(0, it[0] + 1))
         print(f"  BiCGStab: {it[0]} iterations, info {info}")
         A = np.zeros(dofsNe.Nd, dtype=complex)
         A[free] = x

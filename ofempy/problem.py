@@ -10,6 +10,7 @@ import scipy.sparse.linalg as spla
 
 from .assembly import is_per_element
 from .boundary import FixedBoundary, MixedBoundary, NaturalBoundary
+from .linalg import krylov_threads
 
 __all__ = ["InitialCondition", "PhysicalProblem"]
 
@@ -388,7 +389,8 @@ def _amg_cg(A, tol, maxiter):
     M = SmoothedAggregationAMG(A, storage="full").aslinearoperator()
 
     def solve(b, x0=None):
-        x, info = spla.cg(A, b, x0=x0, rtol=tol, maxiter=maxiter, M=M)
+        with krylov_threads():
+            x, info = spla.cg(A, b, x0=x0, rtol=tol, maxiter=maxiter, M=M)
         if info != 0:
             warnings.warn(f"cg did not converge (info {info})", stacklevel=3)
         return x

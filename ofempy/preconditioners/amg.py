@@ -100,6 +100,7 @@ class SmoothedAggregationAMG:
 
     ``amg = SmoothedAggregationAMG(A, theta=0.08, max_coarse=2000)``;
     ``x = amg.apply(b)`` is one V-cycle (``b`` may have several columns).
+    Run SciPy's solvers with it inside ``with ofempy.linalg.blas_threads():``.
 
     Smoothed aggregation (Vanek, Mandel, Brezina): strength of connection
     ``|a_ij| >= theta sqrt(a_ii a_jj)``, greedy aggregation (nodes without

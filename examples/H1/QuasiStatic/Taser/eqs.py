@@ -11,6 +11,7 @@ import numpy as np
 import scipy.sparse.linalg as spla
 
 from ofempy import Geometry, Material
+from ofempy.linalg import blas_threads
 from ofempy.preconditioners import SmoothedAggregationAMG
 
 HERE = Path(__file__).resolve().parent
@@ -61,7 +62,8 @@ def eqs_time_stepping(Sk, Se, free, uD, u, dt, n, callback=None, method="direct"
         amg = SmoothedAggregationAMG(Aff).aslinearoperator()
 
         def solve(rhs, x0):
-            x, info = spla.cg(Aff, rhs, x0=x0, rtol=1e-10, maxiter=1000, M=amg)
+            with blas_threads():  # one BLAS thread: idle ones slow down the sparse kernels
+                x, info = spla.cg(Aff, rhs, x0=x0, rtol=1e-10, maxiter=1000, M=amg)
             if info != 0:
                 raise RuntimeError(f"cg did not converge (info {info})")
             return x

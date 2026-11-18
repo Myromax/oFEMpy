@@ -12,6 +12,7 @@ import scipy.sparse.linalg as spla
 
 from geometry import cube
 from ofempy import DirichletEdge, DOFHandler, HCurlElement, Material, PhysicalProblem
+from ofempy.linalg import blas_threads
 from ofempy.preconditioners import AdditiveJacobi, HiptmairXu
 
 ORDER = 0
@@ -22,7 +23,8 @@ TOL = 1e-8
 def pcg(A, b, M=None):
     it = [0]
     t = time.time()
-    _, info = spla.cg(A, b, rtol=TOL, maxiter=5000, M=M, callback=lambda _: it.__setitem__(0, it[0] + 1))
+    with blas_threads():  # one BLAS thread: idle ones slow down the sparse kernels
+        _, info = spla.cg(A, b, rtol=TOL, maxiter=5000, M=M, callback=lambda _: it.__setitem__(0, it[0] + 1))
     return it[0], time.time() - t, info
 
 

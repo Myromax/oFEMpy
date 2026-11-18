@@ -33,7 +33,9 @@ class HiptmairXu:
     ``hx = HiptmairXu.from_problem(phys, A)`` (``A`` on all DOFs).
     ``hx.apply(r)`` applies the preconditioner (``r`` may be complex, e.g.
     for ``S + 1j omega M`` use the preconditioner of ``S + omega M``);
-    ``hx.aslinearoperator()`` gives the ``M=`` argument of SciPy's solvers.
+    ``hx.aslinearoperator()`` gives the ``M=`` argument of SciPy's solvers;
+    run them inside ``with ofempy.linalg.blas_threads():`` (idle BLAS
+    threads slow down the sparse kernels).
 
     ``cycle``: ``'multiplicative'`` (default, symmetric: smooth, G, Pi, G,
     smooth) or ``'additive'``.

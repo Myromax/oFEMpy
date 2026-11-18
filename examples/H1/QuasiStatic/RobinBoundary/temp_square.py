@@ -14,6 +14,7 @@ import numpy as np
 import scipy.sparse.linalg as spla
 
 from ofempy import DOFHandler, Geometry, H1Element, Material, PhysicalProblem, Robin
+from ofempy.linalg import blas_threads
 from ofempy.preconditioners import SmoothedAggregationAMG
 
 HERE = Path(__file__).resolve().parent
@@ -66,7 +67,10 @@ def run(mesh, degree, name, steps=100, dt=1.0, method="direct"):
         solve = lambda rhs, x0: lu.solve(rhs)
     else:
         amg = SmoothedAggregationAMG(A).aslinearoperator()
-        solve = lambda rhs, x0: spla.cg(A, rhs, x0=x0, rtol=1e-12, maxiter=1000, M=amg)[0]
+
+        def solve(rhs, x0):
+            with blas_threads():  # one BLAS thread: idle ones slow down the sparse kernels
+                return spla.cg(A, rhs, x0=x0, rtol=1e-12, maxiter=1000, M=amg)[0]
     for i in range(1, steps + 1):
         u = solve(b + M / dt @ u, u)
         export(i, u)

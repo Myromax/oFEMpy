@@ -14,8 +14,9 @@ python3 -m venv .venv
 .venv/bin/python -m pytest
 ```
 
-Dependencies: numpy, scipy (>= 1.12), sympy, gmsh, pyamg; matplotlib for
-plots (`pip install -e '.[plot]'`); the tests also use meshio.
+Dependencies: numpy, scipy (>= 1.12), sympy, gmsh, pyamg, threadpoolctl;
+matplotlib for plots (`pip install -e '.[plot]'`); the tests also use
+meshio.
 
 The PyPI `gmsh` wheel links against `libGLU.so.1`. If `import gmsh` fails
 with `libGLU.so.1: cannot open shared object file`, either install the
@@ -232,18 +233,34 @@ Hiptmair-Xu, PEC cube with lowest order H(curl), PCG on S + M to 1e-8:
 |---|---|---|---|
 | iterations | 11 | 11 | 11 |
 | HX setup | 5.6 s | 7.4 s | 6.4 s |
-| PCG solve | 3.2 s (0.29 s/it) | 3.2 s (0.29 s/it) | 2.6 s (0.24 s/it) |
+| PCG solve | 3.2 s (0.29 s/it) | 2.9 s (0.27 s/it) | 2.0 s (0.18 s/it) |
+
+(PCG inside `blas_threads()`, see below.)
 
 Python peaks at 2.8 GB for this run (mesh, assembly and HX).  Before the
 direct SuperLU calls, the real / imaginary splitting and the aggregation
 change, the PCG solve took 0.34 s per iteration on a 879k DOF cube.
 
-OpenBLAS starts one thread per core (32 here).  Their spinning slows down
-the single threaded sparse kernels (Gauss-Seidel, CSR products) by up to
-45 % in the Krylov loops, whose vector operations call BLAS; with
-`OPENBLAS_NUM_THREADS=4` the PCG solve above takes 2.8 s (`"tril"`) /
-2.0 s (`"full"`), and the 3D heat example `temp_cube.py` 24 s instead
-of 36 s.
+OpenBLAS starts one thread per core (32 here).  After every BLAS call of a
+Krylov loop (vector operations, memory bound) its idle threads keep
+spinning and slow down the single threaded sparse kernels (Gauss-Seidel,
+CSR products).  ofempy therefore runs its own Krylov loops (`solve` and
+`parabolic_solve` with `method="cg"`, `gradient_solve`, the P1 projections,
+`lobpcg_mod_proj`) with one BLAS thread (threadpoolctl;
+`ofempy.linalg.KRYLOV_BLAS_THREADS`, `None` switches it off).  Wrap your
+own SciPy solver calls the same way, as the examples do:
+
+```python
+from ofempy.linalg import blas_threads
+
+with blas_threads():
+    x, info = spla.cg(A, b, rtol=1e-8, M=hx.aslinearoperator())
+```
+
+Without the limit (32 BLAS threads) the PCG solve above takes 3.2 s
+(`"tril"`) / 2.4 s (`"full"`), CG with AMG (`storage="full"`) on the 3D
+heat problem (54k DOFs) 0.41 s instead of 0.27 s, and LOBPCG for the
+degree 2 cavity 4.8 s instead of 2.9 s.
 
 ## Status
 

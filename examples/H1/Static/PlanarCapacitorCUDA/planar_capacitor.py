@@ -15,6 +15,7 @@ import scipy.sparse.linalg as spla
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "PlanarCapacitor"))
 from geometry import planar_capacitor  # noqa: E402
 from ofempy import Dirichlet, DOFHandler, H1Element, Material, PhysicalProblem  # noqa: E402
+from ofempy.linalg import blas_threads  # noqa: E402
 
 H = 10           # mesh size height/H
 V1, V2 = 10.0, 0.0
@@ -32,7 +33,8 @@ def cg(S, b, tol=1e-10, maxiter=5000):
             return cupy.asnumpy(x), info, "GPU"
     except Exception:  # no CuPy or no device
         pass
-    x, info = spla.cg(S, b, rtol=tol, maxiter=maxiter)
+    with blas_threads():  # one BLAS thread: idle ones slow down the sparse kernels
+        x, info = spla.cg(S, b, rtol=tol, maxiter=maxiter)
     return x, info, "CPU (no GPU available)"
 
 

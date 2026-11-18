@@ -3,13 +3,59 @@
 from __future__ import annotations
 
 import warnings
+from contextlib import contextmanager
 
 import numpy as np
 import scipy.sparse as sps
 import scipy.sparse.linalg as spla
 
-__all__ = ["SymmetricGaussSeidel", "drop_zero_columns", "ilu_factor", "is_symmetric", "real_matvec", "spd_factor",
-           "symmetrize"]
+__all__ = ["KRYLOV_BLAS_THREADS", "SymmetricGaussSeidel", "blas_threads", "drop_zero_columns", "ilu_factor",
+           "is_symmetric", "krylov_threads", "real_matvec", "spd_factor", "symmetrize"]
+
+#: BLAS threads in the Krylov loops that ofempy runs itself (the CG of
+#: ``solve`` / ``parabolic_solve`` with ``method="cg"``,
+#: ``AdditiveJacobi.gradient_solve``, the P1 projections of ``tools`` and
+#: ``lobpcg_mod_proj``); ``None`` leaves the BLAS libraries alone
+KRYLOV_BLAS_THREADS = 1
+
+_THREADPOOLS = None  # threadpoolctl controller, created on first use
+
+
+@contextmanager
+def blas_threads(limit=1):
+    """Limit the threads of the BLAS libraries (OpenBLAS, MKL, ...) inside the ``with`` block.
+
+    Krylov solvers spend their time in sparse products (single threaded) and
+    in BLAS vector operations (memory bound, nothing to gain from threads).
+    OpenBLAS starts one thread per core, and after every call its idle
+    threads keep spinning, competing with the sparse kernels for memory
+    bandwidth.  On 32 cores one BLAS thread saved 10-35 % of the time of CG
+    with AMG or Hiptmair-Xu and 20-40 % of LOBPCG.  ofempy limits its own
+    Krylov loops (see ``KRYLOV_BLAS_THREADS``); wrap your own solver calls::
+
+        with blas_threads():
+            x, info = spla.bicgstab(A, b, M=hx.aslinearoperator())
+
+    Limiting inside a preconditioner would not help: the spinning comes
+    from the solver's own BLAS calls.  ``limit=None`` does not limit.  Uses
+    threadpoolctl: the limit holds for the whole process while the block
+    runs, for the BLAS libraries loaded at the first call.
+    """
+    if limit is None:
+        yield
+        return
+    global _THREADPOOLS
+    if _THREADPOOLS is None:
+        from threadpoolctl import ThreadpoolController
+
+        _THREADPOOLS = ThreadpoolController()
+    with _THREADPOOLS.limit(limits=limit, user_api="blas"):
+        yield
+
+
+def krylov_threads():
+    """``blas_threads(KRYLOV_BLAS_THREADS)``: the limit of ofempy's own Krylov loops."""
+    return blas_threads(KRYLOV_BLAS_THREADS)
 
 
 def symmetrize(A):

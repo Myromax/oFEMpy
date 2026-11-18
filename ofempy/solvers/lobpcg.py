@@ -9,7 +9,7 @@ import scipy.linalg as sla
 import scipy.sparse as sps
 import scipy.sparse.linalg as spla
 
-from ..linalg import ilu_factor, spd_factor, symmetrize
+from ..linalg import ilu_factor, krylov_threads, spd_factor, symmetrize
 
 __all__ = ["lobpcg_mod_proj"]
 
@@ -38,7 +38,16 @@ def lobpcg_mod_proj(X, S, M, n, maxit, tol, Y, dofs, YMY=None, preconditioner="c
 
     The MATLAB argument order ``(X, S, M, C, n, maxit, tol, Y, YMY, dofs)``
     becomes ``(X, S, M, n, maxit, tol, Y, dofs, YMY)``.
+
+    The BLAS threads are limited to ``linalg.KRYLOV_BLAS_THREADS`` during
+    the iteration (cavity example: 20-40 % less time than with one thread
+    per core).
     """
+    with krylov_threads():
+        return _lobpcg_mod_proj(X, S, M, n, maxit, tol, Y, dofs, YMY, preconditioner, drop_tol, verbose)
+
+
+def _lobpcg_mod_proj(X, S, M, n, maxit, tol, Y, dofs, YMY, preconditioner, drop_tol, verbose):
     dofs = np.asarray(dofs)
     X = np.asarray(X)
     if X.shape[0] != dofs.size:
@@ -160,7 +169,7 @@ def lobpcg_mod_proj(X, S, M, n, maxit, tol, Y, dofs, YMY=None, preconditioner="c
         P, SP, MP = B[:, m:] @ Cp, SB[:, m:] @ Cp, MB[:, m:] @ Cp
 
     if not converged:
-        warnings.warn(f"Maximum iterations reached, {n - q} of {n} eigenpairs did not converge.", stacklevel=2)
+        warnings.warn(f"Maximum iterations reached, {n - q} of {n} eigenpairs did not converge.", stacklevel=3)
     return X, l, Wn, lh
 
 

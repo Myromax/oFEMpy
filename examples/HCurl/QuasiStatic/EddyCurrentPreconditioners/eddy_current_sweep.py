@@ -16,6 +16,7 @@ import scipy.sparse.linalg as spla
 
 from geometry import wire
 from ofempy import DirichletEdge, DOFHandler, HCurlElement, Material, PhysicalProblem, VolumeForce
+from ofempy.linalg import blas_threads
 from ofempy.preconditioners import AdditiveJacobi, HiptmairXu
 
 HERE = Path(__file__).resolve().parent
@@ -29,8 +30,10 @@ KAPPA_CU = 5.8e7
 def bicgstab(A, b, prec):
     it = [0]
     t = time.time()
-    x, info = spla.bicgstab(A, b, rtol=TOL, maxiter=3000, M=spla.LinearOperator(A.shape, matvec=prec, dtype=complex),
-                            callback=lambda _: it.__setitem__(0, it[0] + 1))
+    with blas_threads():  # one BLAS thread: idle ones slow down the sparse kernels
+        x, info = spla.bicgstab(A, b, rtol=TOL, maxiter=3000,
+                                M=spla.LinearOperator(A.shape, matvec=prec, dtype=complex),
+                                callback=lambda _: it.__setitem__(0, it[0] + 1))
     return x, it[0], time.time() - t, info
 
 

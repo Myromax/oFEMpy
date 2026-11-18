@@ -129,6 +129,35 @@ def test_symmetric_gauss_seidel(storage, monkeypatch):
         assert np.shares_memory(T.A.data, A.data)
 
 
+def test_blas_threads(monkeypatch):
+    from threadpoolctl import threadpool_info
+
+    import ofempy.linalg as la
+    from ofempy.problem import _amg_cg
+    from ofempy.solvers import lobpcg as lobpcg_module
+
+    blas = lambda: {i["num_threads"] for i in threadpool_info() if i["user_api"] == "blas"}
+    before = blas()
+    with la.blas_threads():
+        assert blas() == {1}
+        with la.blas_threads(None):  # no limit: unchanged
+            assert blas() == {1}
+    assert blas() == before
+    # ofempy's own Krylov loops run with KRYLOV_BLAS_THREADS
+    seen = []
+    cg = spla.cg
+    monkeypatch.setattr(spla, "cg", lambda *a, **kw: (seen.append(blas()), cg(*a, **kw))[1])
+    A = h1_matrix(mesh(2, 0.2))
+    b = np.ones(A.shape[0])
+    np.testing.assert_allclose(A @ _amg_cg(A, 1e-10, 200)(b), b, atol=1e-8)
+    monkeypatch.setattr(lobpcg_module, "_lobpcg_mod_proj", lambda *a: seen.append(blas()))
+    lobpcg_module.lobpcg_mod_proj(None, None, None, 1, 1, 1e-8, None, None)
+    assert seen == [{1}, {1}]
+    monkeypatch.setattr(la, "KRYLOV_BLAS_THREADS", None)
+    _amg_cg(A, 1e-10, 200)(b)
+    assert seen[-1] == before
+
+
 def test_real_matvec():
     A = h1_matrix(mesh(2, 0.3))
     rng = np.random.default_rng(3)

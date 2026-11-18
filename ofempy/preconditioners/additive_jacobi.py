@@ -9,7 +9,7 @@ import scipy.sparse as sps
 import scipy.sparse.linalg as spla
 from scipy.sparse.linalg import LinearOperator
 
-from ..linalg import ilu_factor, real_matvec, spd_factor, symmetrize
+from ..linalg import ilu_factor, krylov_threads, real_matvec, spd_factor, symmetrize
 from .amg import SmoothedAggregationAMG
 
 __all__ = ["AdditiveJacobi", "extract_blocks"]
@@ -174,7 +174,8 @@ class AdditiveJacobi:
             cols = rhs[:, None] if rhs.ndim == 1 else rhs
             out = []
             for k in range(cols.shape[1]):
-                xk, info = spla.cg(self._Lmat, cols[:, k], rtol=tol, maxiter=1000, M=P)
+                with krylov_threads():
+                    xk, info = spla.cg(self._Lmat, cols[:, k], rtol=tol, maxiter=1000, M=P)
                 if info != 0:
                     warnings.warn(f"cg for the gradient system did not converge (info {info})", stacklevel=2)
                 out.append(xk)

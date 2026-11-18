@@ -24,6 +24,7 @@ import scipy.sparse as sps
 import scipy.sparse.linalg as spla
 
 from .assembly import points, to_sparse, to_vector
+from .linalg import krylov_threads
 from .quadrature import gauss_simplex
 
 __all__ = ["PointLocator", "export_points", "integrate_over_roi", "nodal_curl_recovery", "nodal_recovery",
@@ -72,7 +73,8 @@ def _p1_projection(phys, values_at, ncomp, tol=1e-12):
     out = []
     for c in range(ncomp):
         rhs = to_vector(B[..., c], g.el, g.Nco)
-        x, info = spla.cg(M, rhs, x0=rhs / d, rtol=tol, maxiter=1000, M=jacobi)
+        with krylov_threads():
+            x, info = spla.cg(M, rhs, x0=rhs / d, rtol=tol, maxiter=1000, M=jacobi)
         if info != 0:
             raise RuntimeError(f"cg for the P1 mass matrix did not converge (info {info})")
         out.append(x)
