@@ -1,11 +1,15 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "ofempy"
 version = "0.1.0"
 description = "Python port of the oFEM finite element package"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Myromax" }]
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.26",
@@ -15,6 +19,11 @@ dependencies = [
     "meshio>=5.3",
     "pyamg>=5.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Myromax/oFEMpy"
+Repository = "https://github.com/Myromax/oFEMpy.git"
+Issues = "https://github.com/Myromax/oFEMpy/issues"
 
 [project.optional-dependencies]
 test = ["pytest>=8", "matplotlib>=3.7"]

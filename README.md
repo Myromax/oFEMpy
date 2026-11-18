@@ -1,5 +1,7 @@
 # ofempy
 
+<https://github.com/Myromax/oFEMpy>
+
 Python port of [oFEM](../oFEM) (`source/+ofem_v2`): H1, H(curl) and H(div)
 finite elements of arbitrary degree on triangles and tetrahedra, boundary
 conditions, time stepping, AMG / Hiptmair-Xu preconditioners and LOBPCG.
@@ -219,3 +221,7 @@ Not ported:
   (`NedelecIngel*.m`, `NedelecZagl*.m`, `*_original.m`), `shrinkMesh.m`
   and `degenTensorTet.m` (unfinished), and `HCurlElement.el2edges` (equal
   to `volume_force` with per element values).
+
+## License
+
+MIT, see [LICENSE](LICENSE).
