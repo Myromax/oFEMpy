@@ -9,7 +9,7 @@ import numpy as np
 
 from ..assembly import to_sparse
 from .base import MixedBoundary
-from .integration import BoundaryQuadrature
+from .integration import BoundaryQuadrature, function_data_order
 from .traces import DirichletEdge, tangential_trace
 
 
@@ -45,7 +45,9 @@ class AbsorbingBoundaryCondition(MixedBoundary):
         fe, q = phys.element, self.quad
         order = self.order
         if order is None:
-            order = 2 * max(fe.degree, 1) + (2 if callable(self.factor) else 0)
+            order = 2 * max(fe.degree, 1)
+            if callable(self.factor):
+                order = function_data_order(fe.dim, order + 2)
         w, X = q.rule(order)
         T = tangential_trace(phys, q, X)
         jw = w[None, :] * q.jac[:, None]
@@ -79,7 +81,8 @@ class WaveguideInput(DirichletEdge):
             raise ValueError("WaveguideInput is only defined in 3D")
         from scipy.spatial import cKDTree
 
-        u_in = np.asarray(u_in, dtype=float)
+        u_in = np.asarray(u_in)
+        u_in = u_in if np.iscomplexobj(u_in) else u_in.astype(float)  # a complex mode carries a phase
         x = np.asarray(x, dtype=float)
         if u_in.shape[0] == 2 and u_in.shape[1] != 2:
             u_in = u_in.T
@@ -93,7 +96,7 @@ class WaveguideInput(DirichletEdge):
             _, idx = tree.query(X[:, self.axes], k=self.k)
             idx = idx.reshape(len(X), -1)
             uv = self.u_in[idx].mean(axis=1)
-            out = np.zeros((len(X), 3))
+            out = np.zeros((len(X), 3), dtype=self.u_in.dtype)
             out[:, self.axes[0]], out[:, self.axes[1]] = uv[:, 0], uv[:, 1]
             out[:, free_axis] = 0
             return out

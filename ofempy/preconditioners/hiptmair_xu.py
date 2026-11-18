@@ -6,7 +6,7 @@ import numpy as np
 import scipy.sparse as sps
 from scipy.sparse.linalg import LinearOperator
 
-from ..linalg import SymmetricTril, drop_zero_columns, ilu_factor, is_symmetric, spd_factor, symmetrize
+from ..linalg import SymmetricGaussSeidel, drop_zero_columns, ilu_factor, is_symmetric, spd_factor, symmetrize
 from .amg import SmoothedAggregationAMG
 
 __all__ = ["HiptmairXu"]
@@ -38,12 +38,18 @@ class HiptmairXu:
     ``cycle``: ``'multiplicative'`` (default, symmetric: smooth, G, Pi, G,
     smooth) or ``'additive'``.
 
-    Memory: of the system matrix only ``tril(A)`` and ``diag(A)`` are kept;
-    the AMG hierarchies do the same.  ``A`` must be real symmetric positive
-    definite.
+    ``storage`` (smoother and auxiliary AMG, see
+    :class:`~ofempy.linalg.SymmetricGaussSeidel`): ``"tril"`` (default, as
+    HiptmairXu.m) keeps of the system matrix only ``tril(A)`` and
+    ``diag(A)``; ``"full"`` keeps ``A`` in CSR (the given matrix, not a
+    copy, if it is a float64 CSR matrix, symmetric up to rounding): the
+    smoothing is twice as fast, a cycle about 20 % (``from_problem``
+    restricts ``A`` to the free DOFs, a copy either way).  ``A`` must be
+    real symmetric positive definite; complex residuals are preconditioned
+    by real and imaginary part.
     """
 
-    def __init__(self, A, G, Pi, cycle="multiplicative", aux_solver="amg"):
+    def __init__(self, A, G, Pi, cycle="multiplicative", aux_solver="amg", storage="tril"):
         cycle, aux_solver = cycle.lower(), aux_solver.lower()
         if cycle not in ("multiplicative", "additive"):
             raise ValueError("cycle must be 'multiplicative' or 'additive'")
@@ -54,14 +60,17 @@ class HiptmairXu:
             raise ValueError("A has to be real (use e.g. S + omega*M for S + 1j*omega*M)")
         if not isinstance(Pi, (list, tuple)):
             Pi = [Pi]
-        if not is_symmetric(A):
+        if not is_symmetric(A, rtol=1e-12):  # rounding (assembly): keep A, no copy
             A = symmetrize(A)
-        self.cycle, self.aux_solver = cycle, aux_solver
+        self.cycle, self.aux_solver, self.storage = cycle, aux_solver, storage
         self.G = sps.csr_array(drop_zero_columns(G))
         self.Pi = [sps.csr_array(drop_zero_columns(P)) for P in Pi]
-        self.tril = SymmetricTril(A)
-        self.BG = self._auxiliary(A, self.G)
-        self.BPi = [self._auxiliary(A, P) for P in self.Pi]
+        # transposes as CSC views (explicit CSR copies cost 2/3 of A's memory for 0-10 % speed)
+        self.GT = self.G.T
+        self.PiT = [P.T for P in self.Pi]
+        self.smoother = SymmetricGaussSeidel(A, storage)
+        self.BG = self._auxiliary(A, self.G, self.GT)
+        self.BPi = [self._auxiliary(A, P, PT) for P, PT in zip(self.Pi, self.PiT)]
         self.shape = A.shape
 
     # --------------------------------------------------------- set up
@@ -103,34 +112,38 @@ class HiptmairXu:
             Pi.append(sps.csr_array((vals, (rows, cols)), shape=(phys.DOFs.Nd, g.Nco)))
         return G, Pi
 
-    def _auxiliary(self, A, P):
-        Ap = symmetrize(P.T @ (A @ P))
+    def _auxiliary(self, A, P, PT):
+        Ap = symmetrize(PT @ (A @ P))
         if self.aux_solver == "amg":
-            return SmoothedAggregationAMG(Ap).apply
+            return SmoothedAggregationAMG(Ap, storage=self.storage).apply
         if self.aux_solver == "chol":
             return spd_factor(Ap).solve
         return ilu_factor(Ap).solve
 
     # ----------------------------------------------------------- apply
     def _correct_G(self, r):
-        return self.G @ self.BG(self.G.T @ r)
+        return self.G @ self.BG(self.GT @ r)
 
     def _correct_Pi(self, r):
         x = 0
-        for P, B in zip(self.Pi, self.BPi):
-            x = x + P @ B(P.T @ r)
+        for P, PT, B in zip(self.Pi, self.PiT, self.BPi):
+            x = x + P @ B(PT @ r)
         return x
 
     def apply(self, r):
         r = np.asarray(r)
-        T = self.tril
+        if np.iscomplexobj(r):  # all operators are real
+            return self._apply(r.real) + 1j * self._apply(r.imag)
+        return self._apply(r)
+
+    def _apply(self, r):
+        T = self.smoother
         if self.cycle == "multiplicative":
             x = T.forward(r)  # forward Gauss-Seidel
             x = x + self._correct_G(r - T.matvec(x))
             x = x + self._correct_Pi(r - T.matvec(x))
             x = x + self._correct_G(r - T.matvec(x))
-            x = x + T.backward(r - T.matvec(x))  # backward Gauss-Seidel
-            return x
+            return T.backward(r, x)  # backward Gauss-Seidel
         # symmetric Gauss-Seidel + both corrections
         d = T.d if r.ndim == 1 else T.d[:, None]
         return T.backward(d * T.forward(r)) + self._correct_G(r) + self._correct_Pi(r)

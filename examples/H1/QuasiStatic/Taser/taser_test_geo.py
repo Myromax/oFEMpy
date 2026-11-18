@@ -2,7 +2,8 @@
 
 First the static purely resistive (kappa) and purely capacitive (epsilon)
 potentials for 0 V / 5000 V on the upper / lower ring, then the pulse on
-the upper ring with the lower one grounded; 100 steps of 1 ms.
+the upper ring with the lower one grounded; 100 steps of 1 ms.  The
+systems are solved with CG and AMG (MATLAB: backslash / LU).
 """
 
 import numpy as np
@@ -32,11 +33,11 @@ def main():
     leg.set_para_s("kappa")
     leg.assemble()
     Sk = leg.S
-    u_kappa = leg.solve().copy()      # purely resistive
+    u_kappa = leg.solve(method="cg").copy()      # purely resistive
     leg.set_para_s("epsilon")
     leg.assemble()
     Se = leg.S
-    u_epsilon = leg.solve().copy()    # purely capacitive
+    u_epsilon = leg.solve(method="cg").copy()    # purely capacitive
     mesh.export_vtu(HERE / "exportLeg" / "staticLeg3D",
                     {"uKappa": leg.vertex_values(u_kappa), "uEpsilon": leg.vertex_values(u_epsilon)})
 
@@ -52,7 +53,7 @@ def main():
     export = lambda i, t, u: leg.export_vtu(HERE / "exportLeg" / f"exportLeg3D{i}", "u", u)
     u = dirichlet(0)
     export(0, 0, u)
-    u = eqs_time_stepping(Sk, Se, dofs.freeDOFs, dirichlet, u, DT, N, export)
+    u = eqs_time_stepping(Sk, Se, dofs.freeDOFs, dirichlet, u, DT, N, export, method="cg")
     print(f"TaserTestGeo: {N} steps, potential range at the end [{u.min():.3g}, {u.max():.3g}] V")
     return u
 

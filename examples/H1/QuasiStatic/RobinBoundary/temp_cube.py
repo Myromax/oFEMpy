@@ -32,7 +32,7 @@ def geometry(h=10.0, lc=0.5):
 
 
 def main():
-    return run(geometry(), 2, "tempCube")
+    return run(geometry(), 2, "tempCube", method="cg")  # LU of the 54k DOF system: 40 s
 
 
 if __name__ == "__main__":

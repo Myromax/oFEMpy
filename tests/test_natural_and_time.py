@@ -225,3 +225,43 @@ def test_robin_lumped(square):
     lumped = Robin(0.0, 2.0, 1.0, "x1", square, lumped=True).assemble_mass(phys)
     assert abs(lumped - lumped.T).max() == 0 and lumped.nnz == len(np.unique(exact.nonzero()[0]))
     np.testing.assert_allclose(lumped.diagonal(), np.asarray(exact.sum(axis=1)).ravel(), rtol=1e-14)
+
+
+def test_parabolic_cg_matches_direct(square):
+    phys = heat_problem(square, 2, robin=True)
+    ref = phys.parabolic_solve(280.0, 5, 0.1).copy()
+    phys = heat_problem(square, 2, robin=True)
+    u = phys.parabolic_solve(280.0, 5, 0.1, method="cg", tol=1e-13)
+    np.testing.assert_allclose(u, ref, rtol=0, atol=1e-11 * np.abs(ref).max())
+    with pytest.raises(ValueError, match="method"):
+        phys.parabolic_solve(280.0, 1, 0.1, method="lu")
+
+
+def test_complex_neumann_and_robin(square):
+    phys = setup(square, 2, Material(k=1.0))
+    phys.set_boundary_condition(Neumann(1.0, "rest", square))
+    b1 = finish(phys).b.copy()
+    for value in (1 + 2j, lambda X: (1 + 2j) * np.ones(X.shape[0])):
+        phys = setup(square, 2, Material(k=1.0))
+        phys.set_boundary_condition(Neumann(value, "rest", square))
+        np.testing.assert_allclose(finish(phys).b, (1 + 2j) * b1, atol=1e-15)
+    phys = setup(square, 2, Material(k=1.0))
+    phys.set_boundary_condition(Robin(2j, 1.0, 1.0, "x1", square))
+    phys.set_boundary_condition(Robin(2.0, 1.0, 1.0, "x0", square))
+    finish(phys)
+    assert np.iscomplexobj(phys.b) and set(phys.b_r) == {0, 2}
+    # re-assembly with other conditions drops the old Robin parts
+    square.bd[0].condition = None
+    phys.set_boundary_condition(Dirichlet(1.0, "x0", square))
+    phys.assemble()
+    assert set(phys.b_r) == set(phys.M_robinPart) == {2}
+
+
+def test_function_data_order_is_bounded():
+    from ofempy.boundary.natural import _order
+
+    f = lambda X: X[:, 0]
+    assert _order(H1Element(3, 6), f, base=6) == 12  # triangle rules go up to 12
+    assert _order(H1Element(2, 6), f, base=6) == 14  # Gauss-Legendre on edges
+    assert _order(H1Element(3, 6), 1.0, base=6) == 6
+    assert _order(H1Element(3, 6), f, base=6, order=5) == 5

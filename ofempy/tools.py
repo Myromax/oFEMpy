@@ -23,7 +23,7 @@ import numpy as np
 import scipy.sparse as sps
 import scipy.sparse.linalg as spla
 
-from .assembly import points, to_sparse
+from .assembly import points, to_sparse, to_vector
 from .quadrature import gauss_simplex
 
 __all__ = ["PointLocator", "export_points", "integrate_over_roi", "nodal_curl_recovery", "nodal_recovery",
@@ -50,8 +50,14 @@ def reconstruct_curl(phys, u, order=1):
     return X, C
 
 
-def _p1_projection(phys, values_at, ncomp):
-    """Solve M c = b for P1 functions; ``values_at(l)`` gives the field (Ne, Nq, ncomp)."""
+def _p1_projection(phys, values_at, ncomp, tol=1e-12):
+    """Solve M c = b for P1 functions; ``values_at(l)`` gives the field (Ne, Nq, ncomp).
+
+    The P1 mass matrix is spectrally equivalent to its diagonal (condition
+    number of D^-1 M below 10 for any mesh size), so Jacobi preconditioned
+    CG converges in a few dozen iterations; an LU factorisation of M would
+    be the slowest part for large 3D meshes.
+    """
     g = phys.geometry
     p = max(getattr(phys.element, "degree", 1), 1)
     w, l = gauss_simplex(g.dim, 2 * p + 1)
@@ -60,11 +66,17 @@ def _p1_projection(phys, values_at, ncomp):
     F = values_at(l)  # (Ne, Nq, ncomp)
     B = np.einsum("q,qi,eqc,e->eic", w, lam, F, absdet)
     Me = np.einsum("q,qi,qj,e->eij", w, lam, lam, absdet)
-    M = to_sparse(Me, g.el, g.Nco).tocsc()
-    rhs = np.column_stack([np.bincount(g.el.ravel(), weights=B[..., c].ravel(), minlength=g.Nco)
-                           for c in range(ncomp)])
-    lu = spla.splu(M)
-    return np.column_stack([lu.solve(rhs[:, c]) for c in range(ncomp)])
+    M = to_sparse(Me, g.el, g.Nco)
+    d = M.diagonal()
+    jacobi = spla.LinearOperator(M.shape, matvec=lambda r: r / d, dtype=float)
+    out = []
+    for c in range(ncomp):
+        rhs = to_vector(B[..., c], g.el, g.Nco)
+        x, info = spla.cg(M, rhs, x0=rhs / d, rtol=tol, maxiter=1000, M=jacobi)
+        if info != 0:
+            raise RuntimeError(f"cg for the P1 mass matrix did not converge (info {info})")
+        out.append(x)
+    return np.column_stack(out)
 
 
 def nodal_recovery(phys, u):
@@ -149,11 +161,17 @@ class PointLocator:
     """Find the elements containing query points (MATLAB ``pointLocation``).
 
     Candidates are the elements with the nearest centroids (KD tree), tested
-    with barycentric coordinates; the number of candidates grows until every
-    point is found or all elements were tested.  Build once, query many
+    with barycentric coordinates.  An element can only contain a point within
+    the largest centroid-vertex distance ``radius`` of its centroid, so the
+    number of candidates grows until a point is found or all elements with a
+    centroid that close were tested (points outside the mesh cost a few
+    candidate rounds, not a test of every element).  Build once, query many
     times (MATLAB returned the AABB tree for reuse).  ``parts`` restricts
     the search to these parts (names or indices).
     """
+
+    #: query points per batch (bounds the candidate arrays)
+    batch = 65536
 
     def __init__(self, mesh, parts=None, tol=1e-12):
         from scipy.spatial import cKDTree
@@ -163,7 +181,10 @@ class PointLocator:
             self.elems = np.arange(mesh.Nint)
         else:
             self.elems = np.unique(np.concatenate([mesh.parts[mesh._part_index(p)].elements for p in parts]))
-        self.tree = cKDTree(mesh.co[mesh.el[self.elems]].mean(axis=1))
+        x = mesh.co[mesh.el[self.elems]]
+        c = x.mean(axis=1)
+        self.radius = np.sqrt(((x - c[:, None]) ** 2).sum(axis=2).max()) if self.elems.size else 0.0
+        self.tree = cKDTree(c)
 
     def locate(self, xq):
         """Element index (-1 if outside; MATLAB: NaN) and barycentric coordinates (Nq, dim+1)."""
@@ -171,22 +192,43 @@ class PointLocator:
         nq = xq.shape[0]
         idx = np.full(nq, -1, dtype=np.int64)
         bary = np.full((nq, self.mesh.dim + 1), np.nan)
+        for s in range(0, nq, self.batch):
+            sl = slice(s, min(s + self.batch, nq))
+            idx[sl], bary[sl] = self._locate(xq[sl])
+        return idx, bary
+
+    def _locate(self, xq):
+        nq, ne = xq.shape[0], self.elems.size
+        idx = np.full(nq, -1, dtype=np.int64)
+        bary = np.full((nq, self.mesh.dim + 1), np.nan)
+        if ne == 0:
+            return idx, bary
+        # elements whose centroid is farther than this cannot contain the point
+        bound = self.radius * (1 + 1e-6) + 1e-12 * max(1.0, self.radius)
         todo = np.arange(nq)
-        k = min(8, self.elems.size)
+        k0, k = 0, min(8, ne)
         while todo.size:
-            _, cand = self.tree.query(xq[todo], k=k)
-            cand = cand.reshape(todo.size, -1)
-            for j in range(cand.shape[1]):
-                if not todo.size:
-                    break
-                e = self.elems[cand[: todo.size, j]]
-                b = self.mesh.barycentric_coordinates(xq[todo], e)
-                hit = np.all(b >= -self.tol, axis=1)
-                idx[todo[hit]], bary[todo[hit]] = e[hit], b[hit]
-                todo, cand = todo[~hit], cand[~hit]
-            if k >= self.elems.size:
+            dist, cand = self.tree.query(xq[todo], k=k, distance_upper_bound=bound)
+            dist, cand = dist.reshape(todo.size, -1), cand.reshape(todo.size, -1)
+            # test the new candidates (columns k0..k-1) of all points at once;
+            # missing neighbours (beyond the bound) have the index ne
+            r, j = np.nonzero(cand[:, k0:] < ne)
+            j = j + k0
+            e = self.elems[cand[r, j]]
+            b = self.mesh.barycentric_coordinates(xq[todo[r]], e)
+            hit = np.flatnonzero(np.all(b >= -self.tol, axis=1))
+            # first hit per point (nonzero is row major: candidates by distance)
+            rows, first = np.unique(r[hit], return_index=True)
+            h = hit[first]
+            idx[todo[rows]], bary[todo[rows]] = e[h], b[h]
+            found = np.zeros(todo.size, dtype=bool)
+            found[rows] = True
+            # done: found, or fewer than k elements within the bound (all tested)
+            done = found | (cand[:, -1] >= ne)
+            if k >= ne:
                 break
-            k = min(4 * k, self.elems.size)
+            todo = todo[~done]
+            k0, k = k, min(4 * k, ne)
         return idx, bary
 
 
@@ -219,7 +261,8 @@ def export_points(path, X, point_data=None):
     Covers the purpose of exportAtQuad.m, e.g.
     ``X, U = reconstruct(phys, u); export_points(p, X.reshape(-1, 3), {"E": U.reshape(-1, 3)})``.
     """
-    import meshio
+    from .geometry import vtk_fields
+    from .io.vtu import write_vtu
 
     X = np.asarray(X, dtype=float)
     pts = np.zeros((X.shape[0], 3))
@@ -230,14 +273,5 @@ def export_points(path, X, point_data=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     data = {}
     for k, v in (point_data or {}).items():
-        v = np.asarray(v)
-        if np.iscomplexobj(v):
-            data[k + "_re"], data[k + "_im"] = v.real, v.imag
-        else:
-            data[k] = v
-    for k, v in list(data.items()):
-        if v.ndim == 2 and v.shape[1] == 2:
-            data[k] = np.column_stack([v, np.zeros(len(v))])
-    cells = [("vertex", np.arange(len(pts)).reshape(-1, 1))]
-    meshio.Mesh(pts, cells, point_data=data).write(path)
-    return path
+        data.update(vtk_fields(k, v))
+    return write_vtu(path, pts, np.arange(len(pts)).reshape(-1, 1), "vertex", data)

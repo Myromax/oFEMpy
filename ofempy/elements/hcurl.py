@@ -6,9 +6,10 @@ import numpy as np
 import scipy.sparse as sps
 import sympy as sp
 
-from ..assembly import geometry_factor, material_times, points, ref_tensor_matrices, to_sparse, to_vector
+from ..assembly import as_values, geometry_factor, material_times, points, ref_tensor_matrices, to_sparse, to_vector
 from ..legendre import LegPoly, t, x
 from ..quadrature import gauss_simplex
+from .base import cached_basis, physical_points, reference_values
 from .vector import VectorBasis, cross, curl2, curl3, grad, u, v, w
 
 __all__ = ["HCurlElement"]
@@ -48,6 +49,7 @@ class HCurlElement:
         self.basis = None
 
     # ------------------------------------------------------------- basis
+    @cached_basis
     def compute_basis(self):
         p = self.degree
         leg = LegPoly().compute_polynomials(p + 2)
@@ -221,9 +223,9 @@ class HCurlElement:
     def _load_values(self, f, elco, lq, q, ne, nc):
         """Load values (Ne, nc) at quadrature point q."""
         if callable(f):
-            val = np.asarray(f(points(elco, lq)), dtype=float)
+            val = as_values(f(points(elco, lq)))
         else:
-            val = np.asarray(f, dtype=float)
+            val = as_values(f)
             if val.ndim == 3:  # values at the quadrature points (Ne, Nq, nc)
                 val = val[:, q]
         return np.broadcast_to(val.reshape(-1, nc) if val.ndim else val, (ne, nc))
@@ -302,10 +304,9 @@ class HCurlElement:
             l = np.full((1, self.dim), 1 / (self.dim + 1))
         l = np.atleast_2d(l)
         ue = np.asarray(u)[phys.DOFs.el2DOF]
-        BN, BC = self.N(l)[g.refTet], self.curlN(l)[g.refTet]  # (Ne, Np, ., Ns)
-        X = np.stack([points(g.co[g.el], lq) for lq in l], axis=1)
-        U = np.einsum("eij,epjs,es->epi", g.DinvT, BN, ue)
-        C = np.einsum("epcs,es->epc", BC, ue) / g.detD[:, None, None]
+        X = physical_points(g, l)
+        U = np.einsum("eij,epj->epi", g.DinvT, reference_values(self.N(l), g.refTet, ue))
+        C = reference_values(self.curlN(l), g.refTet, ue) / g.detD[:, None, None]
         if self.dim == 3:
             C = np.einsum("eij,epj->epi", g.Dk, C)
         else:

@@ -8,62 +8,190 @@ import numpy as np
 import scipy.sparse as sps
 import scipy.sparse.linalg as spla
 
-__all__ = ["SymmetricTril", "drop_zero_columns", "ilu_factor", "is_symmetric", "spd_factor", "symmetrize"]
+__all__ = ["SymmetricGaussSeidel", "drop_zero_columns", "ilu_factor", "is_symmetric", "real_matvec", "spd_factor",
+           "symmetrize"]
 
 
 def symmetrize(A):
     return ((A + A.T) / 2).tocsr()
 
 
-def is_symmetric(A):
+def is_symmetric(A, rtol=0.0):
+    """``A == A^T``, up to ``rtol * max|A|`` (assembled matrices are symmetric up to rounding)."""
     D = A - A.T
-    return D.nnz == 0 or abs(D).max() == 0
+    return D.nnz == 0 or abs(D).max() <= rtol * abs(A).max()
 
 
-class SymmetricTril:
-    """A symmetric matrix stored by its lower triangle only.
+def real_matvec(A, x):
+    """``A @ x``; a real ``A`` times a complex ``x`` by real and imaginary part.
 
-    ``L = tril(A)`` is kept as ``Lu = L D^-1`` (unit diagonal, CSC) plus the
-    diagonal ``d``, so both triangular solves run without copying the
-    matrix (``spsolve_triangular`` with ``unit_diagonal`` and
-    ``overwrite_A``; the transposed solve reuses the CSC arrays):
+    SciPy multiplies a real sparse matrix with a complex vector by
+    converting the matrix data to complex in every call; two real products
+    are about twice as fast.
+    """
+    x = np.asarray(x)
+    if not np.iscomplexobj(x) or np.issubdtype(A.dtype, np.complexfloating):
+        return A @ x
+    re, im = A @ x.real, A @ x.imag
+    y = np.empty(re.shape, dtype=np.result_type(re.dtype, np.complex64))
+    y.real, y.imag = re, im
+    return y
 
-    * ``forward(b)``  = ``L^-1 b``    (forward Gauss-Seidel sweep from 0)
-    * ``backward(b)`` = ``L^-T b``    (backward sweep)
-    * ``matvec(x)``   = ``A x = L x + L^T x - d x``
 
-    ``b`` / ``x`` may have several columns and be complex.
+def _superlu_gstrs():
+    """SuperLU's triangular solve behind ``spsolve_triangular`` (private SciPy API), or None.
+
+    Called directly it solves with the stored factor as is: no
+    ``setdiag``, format check, matrix copy or eye matrix per call (twice as
+    fast), and the transposed solve reuses the same arrays.  Checked on a
+    small system; any change of the private interface falls back to
+    ``spsolve_triangular``.
+    """
+    try:
+        from scipy.sparse.linalg._dsolve._superlu import gstrs
+
+        L = sps.csc_array(np.array([[1.0, 0.0], [0.5, 1.0]]))
+        empty = (np.zeros(0), np.zeros(0, np.intc), np.zeros(3, np.intc))
+        x, info = gstrs("T", 2, L.nnz, L.data, L.indices.astype(np.intc), L.indptr.astype(np.intc), 2, 0, *empty,
+                        np.array([1.0, 1.0]))
+        if info == 0 and np.allclose(x, [0.5, 1.0]):
+            return gstrs
+    except Exception:  # noqa: BLE001 - any failure means: use the public function
+        pass
+    return None
+
+
+_GSTRS = _superlu_gstrs()
+
+
+class SymmetricGaussSeidel:
+    """Gauss-Seidel sweeps with a real symmetric matrix ``A``.
+
+    With ``L = tril(A)`` and ``U = triu(A) = L^T``:
+
+    * ``forward(b)``     = ``L^-1 b``  (forward sweep from x = 0)
+    * ``forward(b, x)``  = ``x + L^-1 (b - A x)``  (forward sweep from x)
+    * ``backward(b)``    = ``U^-1 b``  (backward sweep from x = 0)
+    * ``backward(b, x)`` = ``x + U^-1 (b - A x)``
+    * ``matvec(x)``      = ``A x``
+
+    ``storage``:
+
+    * ``"tril"`` (default): only ``L`` with a unit diagonal (CSC) and
+      ``diag(A)`` are kept, half the memory of ``A``.  Both triangular
+      solves use these arrays (SuperLU's sparse triangular solve, the one
+      for ``U`` transposed); a sweep from ``x`` adds a product with ``A``.
+    * ``"full"``: ``A`` in CSR (not copied if it is a canonical float64 CSR
+      matrix already, e.g. the matrix of the Krylov solver), swept with
+      PyAMG's compiled Gauss-Seidel kernel: one pass over the rows per
+      sweep, about twice as fast as ``"tril"``.
+
+    ``b`` / ``x`` may have several columns and be complex (real and
+    imaginary parts are solved separately, the matrix stays real).
     """
 
-    def __init__(self, A):
+    def __init__(self, A, storage="tril"):
+        if storage not in ("tril", "full"):
+            raise ValueError("storage must be 'tril' or 'full'")
         A = sps.csr_array(A)
+        if np.issubdtype(A.dtype, np.complexfloating):
+            raise ValueError("SymmetricGaussSeidel needs a real matrix")
+        if A.dtype != np.float64:
+            A = A.astype(np.float64)
+        A.sum_duplicates()  # one entry per position (the kernel reads the diagonal once)
         self.d = A.diagonal()
         if np.any(self.d == 0):
             raise np.linalg.LinAlgError("zero on the diagonal")
-        Lu = sps.tril(A, format="csc") @ sps.diags_array(1 / self.d)
-        self.Lu = sps.csc_array(Lu)
-        self.Lu.sort_indices()
         self.shape = A.shape
+        self.storage = storage
+        if storage == "full":
+            from pyamg import amg_core
+
+            self.A = A
+            self._kernel = amg_core.gauss_seidel
+        else:
+            self.Lu = sps.csc_array(sps.tril(A, format="csc") @ sps.diags_array(1 / self.d))
+            self.Lu.sort_indices()
+            n = self.shape[0]
+            self._L = (n, self.Lu.nnz, self.Lu.data, self.Lu.indices.astype(np.intc, copy=False),
+                       self.Lu.indptr.astype(np.intc, copy=False))
+            self._U = (n, 0, np.zeros(0), np.zeros(0, np.intc), np.zeros(n + 1, np.intc))  # unit upper factor
 
     @property
     def nnz(self):
-        """nnz of the full symmetric matrix."""
-        return 2 * self.Lu.nnz - self.shape[0]
+        """nnz of the symmetric matrix."""
+        return self.A.nnz if self.storage == "full" else 2 * self.Lu.nnz - self.shape[0]
 
-    def _d(self, b):
+    def _diag(self, b):
         return self.d if b.ndim == 1 else self.d[:, None]
 
-    def forward(self, b):
-        y = spla.spsolve_triangular(self.Lu, b, lower=True, unit_diagonal=True, overwrite_A=True)
-        return y / self._d(b)
-
-    def backward(self, b):
-        return spla.spsolve_triangular(self.Lu.T, b / self._d(b), lower=False, unit_diagonal=True,
-                                       overwrite_A=True)
-
     def matvec(self, x):
-        d = self._d(x)
-        return self.Lu @ (d * x) + d * (self.Lu.T @ x) - d * x
+        if self.storage == "full":
+            return real_matvec(self.A, x)
+        x = np.asarray(x)
+        d = self._diag(x)
+        return real_matvec(self.Lu, d * x) + d * real_matvec(self.Lu.T, x) - d * x
+
+    def forward(self, b, x=None):
+        if self.storage == "full":
+            return self._sweep(b, x, (0, self.shape[0], 1))
+        b = np.asarray(b)
+        if x is None:
+            return self._by_parts(lambda r: self._tri("N", r) / self._diag(r), b)
+        return x + self.forward(b - self.matvec(x))
+
+    def backward(self, b, x=None):
+        if self.storage == "full":
+            return self._sweep(b, x, (self.shape[0] - 1, -1, -1))
+        b = np.asarray(b)
+        if x is None:
+            return self._by_parts(lambda r: self._tri("T", r / self._diag(r)), b)
+        return x + self.backward(b - self.matvec(x))
+
+    # ------------------------------------------------------------ tril
+    @staticmethod
+    def _by_parts(f, b):
+        """``f(b)`` for real ``f``, complex ``b`` by real and imaginary part."""
+        if np.iscomplexobj(b):
+            return f(np.ascontiguousarray(b.real)) + 1j * f(np.ascontiguousarray(b.imag))
+        return f(b.astype(np.float64, copy=False))
+
+    def _tri(self, trans, b):
+        """``Lu^-1 b`` (trans 'N') or ``Lu^-T b`` ('T') for real ``b``."""
+        if _GSTRS is not None:
+            x, info = _GSTRS(trans, *self._L, *self._U, b)
+            if info:
+                raise np.linalg.LinAlgError("singular triangular factor")
+            return np.ascontiguousarray(x)
+        if trans == "N":  # setdiag(1) on the unit diagonal is harmless: no copy
+            return spla.spsolve_triangular(self.Lu, b, lower=True, unit_diagonal=True, overwrite_A=True)
+        # the upper solve zeroes the diagonal of the matrix it is given: copy
+        return spla.spsolve_triangular(self.Lu.T, b, lower=False, unit_diagonal=True)
+
+    # ------------------------------------------------------------ full
+    def _run(self, x, b, rows):
+        """One sweep on the real vector ``x`` in place (the kernel needs contiguous float64)."""
+        x = np.ascontiguousarray(x, dtype=np.float64)
+        self._kernel(self.A.indptr, self.A.indices, self.A.data, x, np.ascontiguousarray(b, dtype=np.float64),
+                     *rows)
+        return x
+
+    def _sweep(self, b, x, rows):
+        b = np.asarray(b)
+        cplx = np.iscomplexobj(b) or (x is not None and np.iscomplexobj(x))
+        if b.ndim == 1 and not cplx:
+            return self._run(np.zeros(b.size) if x is None else np.array(x, dtype=np.float64), b, rows)
+        n = self.shape[0]
+        B = b.reshape(n, -1)
+        X = np.zeros(B.shape, dtype=complex if cplx else float) if x is None else \
+            np.asarray(x).reshape(B.shape).astype(complex if cplx else float)
+        for c in range(B.shape[1]):
+            if cplx:
+                X[:, c] = self._run(X[:, c].real, B[:, c].real, rows) + 1j * self._run(X[:, c].imag, B[:, c].imag,
+                                                                                         rows)
+            else:
+                X[:, c] = self._run(X[:, c], B[:, c], rows)
+        return X.reshape(b.shape)
 
 
 class _Solve:

@@ -9,7 +9,7 @@ import scipy.sparse as sps
 import scipy.sparse.linalg as spla
 from scipy.sparse.linalg import LinearOperator
 
-from ..linalg import ilu_factor, spd_factor, symmetrize
+from ..linalg import ilu_factor, real_matvec, spd_factor, symmetrize
 from .amg import SmoothedAggregationAMG
 
 __all__ = ["AdditiveJacobi", "extract_blocks"]
@@ -61,10 +61,12 @@ class AdditiveJacobi:
         for omega in ...:
             p.set_frequency(omega)   # blocks of S + omega M, L scaled by 1/(1j omega)
 
-    ``gradient_solve(rhs)`` solves ``L x = rhs`` accurately.  The
-    preconditioner accepts blocks of right hand sides.  ``solver='ict'``
-    uses ILU (SciPy has no incomplete Cholesky); ``'amg'`` is offered too,
-    ``G^T M G`` being a discrete Laplacian.
+    ``gradient_solve(rhs)`` solves ``L x = rhs`` accurately (factorisation,
+    or CG with smoothed aggregation AMG, which is symmetric; MATLAB's PCG
+    with ``ichol`` has no SciPy counterpart, and PCG with the non-symmetric
+    ILU stagnates).  The preconditioner accepts blocks of right hand sides.
+    ``solver='ict'`` uses ILU (SciPy has no incomplete Cholesky); ``'amg'``
+    is offered too, ``G^T M G`` being a discrete Laplacian.
     """
 
     def __init__(self, dofhandler, A, M=None):
@@ -91,9 +93,10 @@ class AdditiveJacobi:
         self._nkeys = ukey.size
         self.nf = free.size
         self.prec = None
-        self.G = None
+        self.G = self.GT = None
         self._L = None
         self._Lmat = None
+        self._L_cg = None  # symmetric preconditioner of the accurate gradient solve
         self.nodal_correct = False
         self.use_decomp = False
         self.grad_scale = 1.0
@@ -126,6 +129,8 @@ class AdditiveJacobi:
         """Gradient correction with a given ``L = G^T A G`` (indexed by all gradient columns)."""
         self.nodal_correct = True
         self.G, nz = self._restrict(G, free, amsdofs)
+        self.GT = self.G.T
+        self._L_cg = None
         L = sps.csr_array(L)[amsdofs][:, amsdofs]
         self._Lmat = sps.csr_array(L[nz][:, nz])
         self.grad_scale = 1.0
@@ -137,8 +142,10 @@ class AdditiveJacobi:
         solver = solver.lower()
         self.nodal_correct = True
         self.G, _ = self._restrict(G, free, amsdofs)
+        self.GT = self.G.T
+        self._L_cg = None
         Mf = sps.csr_array(M)[free][:, free]
-        self._Lmat = symmetrize(self.G.T @ Mf @ self.G)
+        self._Lmat = symmetrize(self.GT @ Mf @ self.G)
         if solver == "chol":
             self._L = _factorise(self._Lmat)
             self.use_decomp = True
@@ -160,7 +167,10 @@ class AdditiveJacobi:
         if self.use_decomp:
             x = self._L.solve(rhs)
         else:
-            P = LinearOperator(self._Lmat.shape, matvec=self._apply_L, dtype=self._Lmat.dtype)
+            if self._L_cg is None:
+                amg = self._L if isinstance(self._L, SmoothedAggregationAMG) else SmoothedAggregationAMG(self._Lmat)
+                self._L_cg = LinearOperator(self._Lmat.shape, matvec=amg.apply, dtype=self._Lmat.dtype)
+            P = self._L_cg
             cols = rhs[:, None] if rhs.ndim == 1 else rhs
             out = []
             for k in range(cols.shape[1]):
@@ -175,9 +185,9 @@ class AdditiveJacobi:
         if self.prec is None:
             raise RuntimeError("call set_frequency before using the preconditioner")
         r = np.asarray(r)
-        y = self.prec @ r
+        y = real_matvec(self.prec, r)
         if self.nodal_correct:
-            y = y + self.G @ (self.grad_scale * self._apply_L(self.G.T @ r))
+            y = y + self.grad_scale * real_matvec(self.G, self._apply_L(real_matvec(self.GT, r)))
         return y
 
     apply = preconditioner

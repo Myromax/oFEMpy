@@ -1,7 +1,8 @@
 """Voltage pulse in a 3D leg (port of Taser.m).
 
 Skin, fat, muscle, blood and bone; the pulse on the left electrode, ground
-on the right one; 100 steps of 1 us.
+on the right one; 100 steps of 1 us (CG with AMG instead of an LU
+factorisation, see eqs.py).
 """
 
 import numpy as np
@@ -41,7 +42,7 @@ def main():
     export = lambda i, t, u: leg.export_vtu(HERE / "exportLeg" / f"exportLeg3D{i}", "u", u)
     u = dirichlet(0)
     export(0, 0, u)
-    u = eqs_time_stepping(Sk, Se, dh.freeDOFs, dirichlet, u, DT, N, export)
+    u = eqs_time_stepping(Sk, Se, dh.freeDOFs, dirichlet, u, DT, N, export, method="cg")
     print(f"Taser: {N} steps, potential range at the end [{u.min():.3g}, {u.max():.3g}] V")
     return u
 

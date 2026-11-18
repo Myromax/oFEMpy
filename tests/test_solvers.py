@@ -9,7 +9,7 @@ import scipy.sparse.linalg as spla
 
 from ofempy import (AbsorbingBoundaryCondition, DirichletEdge, DOFHandler, Geometry, H1Element, HCurlElement,
                     Material, PhysicalProblem, WaveguideInput)
-from ofempy.linalg import SymmetricTril, drop_zero_columns
+from ofempy.linalg import SymmetricGaussSeidel, drop_zero_columns, real_matvec
 from ofempy.preconditioners import AdditiveJacobi, HiptmairXu, SmoothedAggregationAMG
 from ofempy.preconditioners.additive_jacobi import extract_blocks
 from ofempy.preconditioners.amg import _aggregate_python, aggregate, strength
@@ -89,19 +89,55 @@ def pcg_iterations(A, b, M=None, tol=1e-8):
 
 
 # ------------------------------------------------------------ linalg
-def test_symmetric_tril():
+@pytest.mark.parametrize("storage", ["tril", "full", "tril-fallback"])
+def test_symmetric_gauss_seidel(storage, monkeypatch):
     A = h1_matrix(mesh(2, 0.2))
-    T = SymmetricTril(A)
+    if storage == "tril-fallback":  # spsolve_triangular instead of SuperLU's private gstrs
+        import ofempy.linalg
+
+        monkeypatch.setattr(ofempy.linalg, "_GSTRS", None)
+        storage = "tril"
+    T = SymmetricGaussSeidel(A, storage)
     Ad = A.toarray()
-    L = np.tril(Ad)
+    L, U = np.tril(Ad), np.triu(Ad)
     rng = np.random.default_rng(0)
-    for b in (rng.standard_normal(A.shape[0]), rng.standard_normal((A.shape[0], 3)),
-              rng.standard_normal(A.shape[0]) + 1j * rng.standard_normal(A.shape[0])):
+    n = A.shape[0]
+    for b in (rng.standard_normal(n), rng.standard_normal((n, 3)),
+              rng.standard_normal(n) + 1j * rng.standard_normal(n),
+              rng.standard_normal((n, 2)) + 1j * rng.standard_normal((n, 2))):
+        x = rng.standard_normal(b.shape) + (1j * rng.standard_normal(b.shape) if np.iscomplexobj(b) else 0)
+        b0, x0 = b.copy(), x.copy()
         np.testing.assert_allclose(T.forward(b), sla.solve_triangular(L, b, lower=True), rtol=1e-10, atol=1e-12)
-        np.testing.assert_allclose(T.backward(b), sla.solve_triangular(L.T, b, lower=False), rtol=1e-10,
-                                   atol=1e-12)
+        np.testing.assert_allclose(T.backward(b), sla.solve_triangular(U, b, lower=False), rtol=1e-10, atol=1e-12)
+        # sweeps from x: x + L^-1 (b - A x) and x + U^-1 (b - A x)
+        np.testing.assert_allclose(T.forward(b, x), x + sla.solve_triangular(L, b - Ad @ x, lower=True),
+                                   rtol=1e-10, atol=1e-12)
+        np.testing.assert_allclose(T.backward(b, x), x + sla.solve_triangular(U, b - Ad @ x, lower=False),
+                                   rtol=1e-10, atol=1e-12)
         np.testing.assert_allclose(T.matvec(b), Ad @ b, rtol=1e-12, atol=1e-12)
+        np.testing.assert_array_equal(b, b0)  # inputs are not modified
+        np.testing.assert_array_equal(x, x0)
     assert T.nnz == A.nnz
+    # a matvec after a backward solve (spsolve_triangular zeroed the shared diagonal)
+    T.backward(b)
+    np.testing.assert_allclose(T.matvec(b), Ad @ b, rtol=1e-12, atol=1e-12)
+    with pytest.raises(ValueError):
+        SymmetricGaussSeidel(A * 1j)
+    with pytest.raises(ValueError):
+        SymmetricGaussSeidel(A, "lower")
+    if storage == "full":  # the given CSR matrix is used, not copied
+        assert np.shares_memory(T.A.data, A.data)
+
+
+def test_real_matvec():
+    A = h1_matrix(mesh(2, 0.3))
+    rng = np.random.default_rng(3)
+    for x in (rng.standard_normal(A.shape[0]) + 1j * rng.standard_normal(A.shape[0]),
+              rng.standard_normal((A.shape[0], 2)) + 1j * rng.standard_normal((A.shape[0], 2)),
+              rng.standard_normal(A.shape[0])):
+        np.testing.assert_allclose(real_matvec(A, x), A.toarray() @ x, rtol=1e-12, atol=1e-12)
+    B = A * (1 + 1j)
+    np.testing.assert_allclose(real_matvec(B, x), B.toarray() @ x, rtol=1e-12, atol=1e-12)
 
 
 def test_drop_zero_columns():
@@ -121,9 +157,51 @@ def test_aggregation_with_isolated_nodes():
     A = sps.csr_array(sps.block_diag([h1_matrix(mesh(2, 0.3)), sps.eye_array(3)]))
     agg = aggregate(A, 0.08)
     ref = _aggregate_python(strength(A, 0.08))
-    # same partition (the isolated nodes are numbered last)
-    pairs = set(zip(agg, ref))
-    assert len(pairs) == len(set(agg)) == len(set(ref))
+    # isolated nodes are left to the smoother (MATLAB: one-node aggregates) ...
+    n = A.shape[0]
+    np.testing.assert_array_equal(agg[n - 3:], -1)
+    assert agg[: n - 3].min() == 0 and np.unique(agg[: n - 3]).size == agg[: n - 3].max() + 1
+    # ... the other nodes have the aggregates of the MATLAB algorithm
+    pairs = set(zip(agg[: n - 3], ref[: n - 3]))
+    assert len(pairs) == len(set(agg[: n - 3])) == len(set(ref[: n - 3]))
+    # the hierarchy works with isolated nodes
+    amg = SmoothedAggregationAMG(A, max_coarse=20)
+    assert len(amg.levels) >= 1
+    b = np.random.default_rng(4).standard_normal(n)
+    pcg_iterations(A, b, amg.aslinearoperator())
+
+
+def test_aggregation_python_fallback(monkeypatch):
+    """Without PyAMG the MATLAB algorithm is used, with the isolated nodes unaggregated."""
+    import builtins
+
+    A = sps.csr_array(sps.block_diag([h1_matrix(mesh(2, 0.3)), sps.eye_array(3)]))
+    ref = aggregate(A, 0.08)
+    real_import = builtins.__import__
+
+    def no_pyamg(name, *args, **kw):
+        if name.startswith("pyamg"):
+            raise ImportError(name)
+        return real_import(name, *args, **kw)
+
+    monkeypatch.setattr(builtins, "__import__", no_pyamg)
+    agg = aggregate(A, 0.08)
+    np.testing.assert_array_equal(agg < 0, ref < 0)
+    assert len(set(zip(agg, ref))) == len(set(ref))
+
+
+@pytest.mark.parametrize("storage", ["tril", "full"])
+def test_amg_complex_and_blocks(storage):
+    A = h1_matrix(mesh(2, 0.1))
+    amg = SmoothedAggregationAMG(A, max_coarse=50, storage=storage)
+    rng = np.random.default_rng(5)
+    x, y = rng.standard_normal((2, A.shape[0]))
+    np.testing.assert_allclose(amg.apply(x + 1j * y), amg.apply(x) + 1j * amg.apply(y), rtol=1e-12, atol=1e-14)
+    np.testing.assert_allclose(amg.apply(np.column_stack([x, y])), np.column_stack([amg.apply(x), amg.apply(y)]),
+                               rtol=1e-12, atol=1e-14)
+    # both storages give the same V-cycle
+    other = SmoothedAggregationAMG(A, max_coarse=50, storage="full" if storage == "tril" else "tril")
+    np.testing.assert_allclose(other.apply(x), amg.apply(x), rtol=1e-10, atol=1e-12 * np.abs(amg.apply(x)).max())
 
 
 @pytest.mark.parametrize("h", [0.15, 0.08])
@@ -230,6 +308,45 @@ def test_additive_jacobi():
         np.testing.assert_allclose(1j * omega * (sw._Lmat @ x), rhs, rtol=0, atol=1e-8 * np.abs(rhs).max())
     with pytest.raises(RuntimeError):
         AdditiveJacobi(ph.DOFs, ph.S, ph.M).preconditioner(b)
+
+
+def test_additive_jacobi_gradient_solve_high_contrast():
+    """PCG with the non-symmetric ILU stagnated on G^T M G with a large conductivity contrast."""
+    import warnings
+
+    ph = hcurl_problem(mesh(3, 0.3), 0)
+    g = ph.geometry
+    x = g.co[g.el].mean(axis=1)[:, 0]
+    g.set_material("Domain", Material(stiff=1.0, mass=np.where(x < 0.5, 5.8e7, 1.0)))
+    ph.assemble()
+    f = ph.DOFs.freeDOFs
+    G = ph.element.ams(ph)
+    aj = AdditiveJacobi(ph.DOFs, ph.S, ph.M)
+    aj.gradient_correction(G, ph.M, f, ph.DOFs.ams_dofs(ph), solver="ict")
+    aj.set_frequency(1.0)
+    rhs = np.random.default_rng(3).standard_normal(aj.G.shape[1])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        x = aj.gradient_solve(rhs)
+    np.testing.assert_allclose(1j * (aj._Lmat @ x), rhs, rtol=0, atol=1e-9 * np.abs(rhs).max())
+    # the preconditioner takes complex residuals (real block inverses in sweep mode)
+    r = np.random.default_rng(4).standard_normal((2, f.size))
+    rc = r[0] + 1j * r[1]
+    np.testing.assert_allclose(aj.preconditioner(rc), aj.preconditioner(r[0]) + 1j * aj.preconditioner(r[1]),
+                               rtol=1e-12, atol=1e-14)
+
+
+@pytest.mark.parametrize("storage", ["tril", "full"])
+def test_hiptmair_xu_complex_residual(storage):
+    ph = hcurl_problem(mesh(3, 0.4), 1)
+    hx = HiptmairXu.from_problem(ph, (ph.S + ph.M).tocsr(), storage=storage)
+    r = np.random.default_rng(6).standard_normal((2, hx.shape[0]))
+    np.testing.assert_allclose(hx.apply(r[0] + 1j * r[1]), hx.apply(r[0]) + 1j * hx.apply(r[1]), rtol=1e-12,
+                               atol=1e-14)
+    ref = np.column_stack([hx.apply(r[0]), hx.apply(r[1])])
+    np.testing.assert_allclose(hx.apply(r.T), ref, rtol=0, atol=1e-10 * np.abs(ref).max())
+    other = HiptmairXu.from_problem(ph, (ph.S + ph.M).tocsr(), storage="full" if storage == "tril" else "tril")
+    np.testing.assert_allclose(other.apply(r[0]), ref[:, 0], rtol=0, atol=1e-10 * np.abs(ref).max())
 
 
 # ---------------------------------------------------------- LOBPCG

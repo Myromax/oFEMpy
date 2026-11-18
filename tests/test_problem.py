@@ -196,6 +196,62 @@ def test_chunked_assembly_matches(square):
     assert chunked.S.indices.dtype == np.int32
 
 
+def test_chunked_assembly_entry_budget(square):
+    """Chunks bounded by element matrix entries (high degrees) and summed pairwise give the same matrix."""
+    ref = make_problem(square, 3, Material(kappa=np.linspace(1, 2, square.Nint), rho=2.0), [], mass=True)
+    old = PhysicalProblem.assembly_entries
+    try:
+        PhysicalProblem.assembly_entries = 10 * 10**2 * 5  # Ns = 10: 5 elements per chunk
+        chunked = make_problem(square, 3, Material(kappa=np.linspace(1, 2, square.Nint), rho=2.0), [], mass=True)
+    finally:
+        PhysicalProblem.assembly_entries = old
+    assert square.Nint > 30  # many chunks (odd counts exercise the pairwise sums)
+    assert abs(chunked.S - ref.S).max() < 1e-13 * abs(ref.S).max()
+    assert abs(chunked.M - ref.M).max() < 1e-13 * abs(ref.M).max()
+
+
+def test_solve_lifts_with_the_solved_matrix(square):
+    """With a mass matrix present, solve() (S only) must lift the Dirichlet values with S alone."""
+    exact = lambda X: 2 + 3 * X[:, 0] - X[:, 1]
+    phys = make_problem(square, 2, Material(kappa=1.0, rho=5.0), [(exact, "all")], mass=True)
+    phys.solve()
+    assert nodal_error(phys, exact) < 1e-12
+    # the system matrix: Dirichlet values unchanged, free values solve (S + M) u = b
+    u = phys.solve(matrix=phys.system_matrix())
+    free, fixed = phys.DOFs.freeDOFs, phys.DOFs.fixedDOFs
+    np.testing.assert_allclose(u[fixed], phys.u[fixed])
+    A = phys.system_matrix().toarray()
+    np.testing.assert_allclose((A @ u)[free], 0, atol=1e-10)
+
+
+def test_complex_system_solution(square):
+    phys = make_problem(square, 2, Material(kappa=1.0, rho=1.0), [(lambda X: X[:, 0], "x1")], force=1.0, mass=True)
+    A = phys.S + 1j * phys.M
+    u = phys.solve(matrix=A)
+    assert np.iscomplexobj(u) and np.abs(u.imag).max() > 1e-3
+    free = phys.DOFs.freeDOFs
+    bnat = phys.b + phys.system_matrix() @ np.where(phys.DOFs.fixed, phys.u, 0)
+    np.testing.assert_allclose((A @ u)[free], bnat[free], atol=1e-12)
+    # complex data: a complex Dirichlet value and a complex force
+    exact = lambda X: (1 + 2j) * X[:, 0]
+    phys = make_problem(square, 1, Material(kappa=1.0), [(exact, "all")], force=0.0)
+    phys.solve()
+    np.testing.assert_allclose(phys.vertex_values(), exact(square.co), atol=1e-12)
+    phys = make_problem(square, 2, Material(kappa=1.0), [(0.0, "all")], force=1 + 1j)
+    real = make_problem(square, 2, Material(kappa=1.0), [(0.0, "all")], force=1.0)
+    np.testing.assert_allclose(phys.solve(), (1 + 1j) * real.solve(), atol=1e-14)
+    phys = make_problem(square, 2, Material(kappa=1.0), [(0.0, "all")], force=lambda X: 1j * X[:, 0])
+    real = make_problem(square, 2, Material(kappa=1.0), [(0.0, "all")], force=lambda X: X[:, 0])
+    np.testing.assert_allclose(phys.solve(), 1j * real.solve(), atol=1e-14)
+
+
+def test_cg_solve_matches_direct(square):
+    exact = lambda X: X[:, 0] ** 2 + X[:, 1]
+    phys = make_problem(square, 3, Material(kappa=1.0), [(exact, "all")], force=-2.0)
+    ud = phys.solve().copy()
+    np.testing.assert_allclose(phys.solve(method="cg", tol=1e-12), ud, atol=1e-9)
+
+
 def test_points_helper():
     elco = np.array([[[0.0, 0], [2, 0], [0, 4]]])
     np.testing.assert_allclose(points(elco, np.array([0.5, 0.25])), [[1.0, 1.0]])

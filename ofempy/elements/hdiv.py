@@ -9,6 +9,7 @@ from ..assembly import geometry_factor, material_times, points, ref_tensor_matri
 from ..legendre import LegPoly, t, x
 from ..quadrature import gauss_simplex
 from .hcurl import HCurlElement
+from .base import cached_basis, physical_points, reference_values
 from .vector import VectorBasis, cross, curl3, div, grad, u, v, w
 
 __all__ = ["HDivElement"]
@@ -41,6 +42,7 @@ class HDivElement:
         self.DOFsPerElement = 0
         self.basis = None
 
+    @cached_basis
     def compute_basis(self):
         p = self.degree
         if self.dim == 2:
@@ -168,8 +170,7 @@ class HDivElement:
             l = np.full((1, self.dim), 1 / (self.dim + 1))
         l = np.atleast_2d(l)
         ue = np.asarray(u)[phys.DOFs.el2DOF]
-        BN, BD = self.N(l)[g.refTet], self.divN(l)[g.refTet]
-        X = np.stack([points(g.co[g.el], lq) for lq in l], axis=1)
-        U = np.einsum("eij,epjs,es->epi", g.Dk, BN, ue) / g.detD[:, None, None]
-        D = np.einsum("eps,es->ep", BD[:, :, 0], ue) / g.detD[:, None]
+        X = physical_points(g, l)
+        U = np.einsum("eij,epj->epi", g.Dk, reference_values(self.N(l), g.refTet, ue)) / g.detD[:, None, None]
+        D = reference_values(self.divN(l), g.refTet, ue)[..., 0] / g.detD[:, None]
         return X, U, D

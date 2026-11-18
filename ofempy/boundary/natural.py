@@ -7,7 +7,7 @@ import scipy.sparse as sps
 
 from ..assembly import to_sparse, to_vector
 from .base import MixedBoundary, NaturalBoundary
-from .integration import BoundaryQuadrature
+from .integration import BoundaryQuadrature, function_data_order
 
 
 def _order(fe, *values, base, order=None):
@@ -15,12 +15,14 @@ def _order(fe, *values, base, order=None):
 
     ``base`` if all values are constants (the integrand is then a
     polynomial of that degree), ``2p + 2`` if any value is a function: exact
-    for data up to degree p + 2 (MATLAB's Neumann used p + 2 throughout).
-    ``order`` overrides the choice.
+    for data up to degree p + 2 (MATLAB's Neumann used p + 2 throughout;
+    bounded by the highest available rule).  ``order`` overrides the choice.
     """
     if order is not None:
         return order
-    return 2 * fe.degree + 2 if any(callable(v) for v in values) else base
+    if any(callable(v) for v in values):
+        return function_data_order(fe.dim, 2 * fe.degree + 2)
+    return base
 
 
 class Neumann(NaturalBoundary):

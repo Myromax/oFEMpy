@@ -14,6 +14,7 @@ import numpy as np
 import scipy.sparse.linalg as spla
 
 from ofempy import DOFHandler, Geometry, H1Element, Material, PhysicalProblem, Robin
+from ofempy.preconditioners import SmoothedAggregationAMG
 
 HERE = Path(__file__).resolve().parent
 LUMPED = False
@@ -39,7 +40,8 @@ def geometry(h=10.0, lc=0.1):
         gmsh.finalize()
 
 
-def run(mesh, degree, name, steps=100, dt=1.0):
+def run(mesh, degree, name, steps=100, dt=1.0, method="direct"):
+    """``method``: "direct" (LU, as in MATLAB) or "cg" (CG with AMG, started from the last step)."""
     fe = H1Element(mesh.dim, degree).compute_basis()
     dofs = DOFHandler(mesh)
     dofs.attach(fe)
@@ -58,9 +60,15 @@ def run(mesh, degree, name, steps=100, dt=1.0):
     u[dofs.n2DOF[:, 0]] = 200.0  # constant initial value (vertex DOFs of the hierarchical basis)
     export = lambda i, u: phys.export_vtu(HERE / "export" / f"{name}{i}", "T", u)
     export(0, u)
-    lu = spla.splu((S + M / dt + MR).tocsc())
+    A = (S + M / dt + MR).tocsr()
+    if method == "direct":
+        lu = spla.splu(A.tocsc())
+        solve = lambda rhs, x0: lu.solve(rhs)
+    else:
+        amg = SmoothedAggregationAMG(A).aslinearoperator()
+        solve = lambda rhs, x0: spla.cg(A, rhs, x0=x0, rtol=1e-12, maxiter=1000, M=amg)[0]
     for i in range(1, steps + 1):
-        u = lu.solve(b + M / dt @ u)
+        u = solve(b + M / dt @ u, u)
         export(i, u)
     T = phys.vertex_values(u)
     print(f"{name}: T after {steps * dt:g} s in [{T.min():.2f}, {T.max():.2f}] (steady state 370 ... 450)")

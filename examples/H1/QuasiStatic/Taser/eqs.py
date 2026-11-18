@@ -11,6 +11,7 @@ import numpy as np
 import scipy.sparse.linalg as spla
 
 from ofempy import Geometry, Material
+from ofempy.preconditioners import SmoothedAggregationAMG
 
 HERE = Path(__file__).resolve().parent
 EPS0 = Material.eps0
@@ -41,14 +42,29 @@ def pulse_gen(endtime, timestep, peak, f, c, x=0.0):
     return peak * np.sin(2 * np.pi * f * (x / c - t))
 
 
-def eqs_time_stepping(Sk, Se, free, uD, u, dt, n, callback=None):
+def eqs_time_stepping(Sk, Se, free, uD, u, dt, n, callback=None, method="direct"):
     """Implicit Euler for (Sk + Se d/dt) u = 0 with Dirichlet values ``uD(t)``.
 
     ``uD(t)`` returns the full DOF vector with the Dirichlet values (the free
     DOFs are ignored); ``callback(i, t, u)`` is called after every step.
+    ``method``: ``"direct"`` (one LU factorisation, as eqsTimeStepping.m) or
+    ``"cg"`` (CG with smoothed aggregation AMG, started from the previous
+    step; much faster for the 3D meshes, whose LU factorisation takes
+    half a minute).
     """
     A = (Sk + Se / dt).tocsr()
-    lu = spla.splu(A[free][:, free].tocsc())
+    Aff = A[free][:, free]
+    if method == "direct":
+        lu = spla.splu(Aff.tocsc())
+        solve = lambda rhs, x0: lu.solve(rhs)
+    else:
+        amg = SmoothedAggregationAMG(Aff).aslinearoperator()
+
+        def solve(rhs, x0):
+            x, info = spla.cg(Aff, rhs, x0=x0, rtol=1e-10, maxiter=1000, M=amg)
+            if info != 0:
+                raise RuntimeError(f"cg did not converge (info {info})")
+            return x
     is_free = np.zeros(u.size, dtype=bool)
     is_free[free] = True
     for i in range(1, n + 1):
@@ -57,7 +73,7 @@ def eqs_time_stepping(Sk, Se, free, uD, u, dt, n, callback=None):
         u = uD(t).copy()
         u[is_free] = 0
         rhs = Se @ u_old / dt - A @ u
-        u[free] = lu.solve(rhs[free])
+        u[free] = solve(rhs[free], u_old[free])
         if callback is not None:
             callback(i, t, u)
     return u

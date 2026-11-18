@@ -20,9 +20,9 @@ import inspect
 import numpy as np
 import scipy.sparse.linalg as spla
 
-from ..assembly import to_sparse, to_vector
+from ..assembly import as_values, to_sparse, to_vector
 from .base import FixedBoundary
-from .integration import BoundaryQuadrature
+from .integration import BoundaryQuadrature, function_data_order
 
 
 class _TraceBoundary(FixedBoundary):
@@ -50,16 +50,24 @@ class _TraceBoundary(FixedBoundary):
             fe, q = phys.element, self.quad
             order = self.order
             if order is None:
-                order = 2 * max(fe.degree, 1) + (2 if callable(self.value) else 0)
+                order = 2 * max(fe.degree, 1)
+                if callable(self.value):
+                    order = function_data_order(fe.dim, order + 2)
             w, X = q.rule(order)
             T, G = self._trace(phys, X)
             jw = w[None, :] * q.jac[:, None]  # (Nf, Nq)
             Me = np.einsum("fq,fqcs,fqct->fst", jw, T, T)
             Fe = np.einsum("fq,fqc,fqcs->fs", jw, G, T)
             el2DOF = dofs.el2DOF[q.elem]
-            M = to_sparse(Me, el2DOF, dofs.Nd)[bd][:, bd]
+            M = to_sparse(Me, el2DOF, dofs.Nd)
             b = to_vector(Fe, el2DOF, dofs.Nd)[bd]
-            u[bd] = spla.spsolve(M.tocsc(), b)
+            # DOFs of the cells fixed by an earlier condition (entities it shares
+            # with this one, see check_boundaries) keep their values: project the rest
+            known = np.flatnonzero(dofs.fixed)
+            if known.size and np.any(phys.u[known]):
+                b = b - M[bd][:, known] @ phys.u[known]
+            u = u.astype(np.result_type(u, b))  # complex data give complex values
+            u[bd] = spla.spsolve(M[bd][:, bd].tocsc(), b)
         dofs.reduce_dofs(self)
         self.u = u
         return u
@@ -68,7 +76,7 @@ class _TraceBoundary(FixedBoundary):
         """Data at ``X`` (Nf, Nq, dim): (Nf, Nq) + value shape for constants, else g(X) / g(X, n)."""
         nf, nq, dim = X.shape
         if not callable(self.value):
-            val = np.asarray(self.value, dtype=float)
+            val = as_values(self.value)
             return np.broadcast_to(val, (nf, nq) + val.shape)
         pts = X.reshape(-1, dim)
         try:
@@ -79,7 +87,7 @@ class _TraceBoundary(FixedBoundary):
             v = self.value(pts, np.repeat(self.quad.normal, nq, axis=0))
         else:
             v = self.value(pts)
-        v = np.asarray(v, dtype=float)
+        v = as_values(v)
         return v.reshape((nf, nq) + v.shape[1:])
 
 

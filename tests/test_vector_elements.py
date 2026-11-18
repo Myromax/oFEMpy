@@ -235,6 +235,46 @@ def test_dirichlet_edge_constant_and_zero(cube):
     assert not np.any(zero.u) and zero.DOFs.fixed.sum() == fixed.size
 
 
+def _cube_two_sides():
+    """Unit cube with BD:bottom (z = 0), BD:side (x = 0), sharing an edge, and BD:both (their union)."""
+    gmsh.initialize()
+    gmsh.option.setNumber("General.Terminal", 0)
+    try:
+        occ = gmsh.model.occ
+        occ.addBox(0, 0, 0, 1, 1, 1)
+        occ.synchronize()
+        gmsh.option.setNumber("Mesh.MeshSizeMax", 0.5)
+        gmsh.model.addPhysicalGroup(3, [1], name="M:Domain")
+        com = {t: np.array(occ.getCenterOfMass(2, t)) for _, t in gmsh.model.getEntities(2)}
+        bottom = [t for t, c in com.items() if abs(c[2]) < 1e-12]
+        side = [t for t, c in com.items() if abs(c[0]) < 1e-12]
+        gmsh.model.addPhysicalGroup(2, bottom, name="BD:bottom")
+        gmsh.model.addPhysicalGroup(2, side, name="BD:side")
+        gmsh.model.addPhysicalGroup(2, bottom + side, name="BD:both")
+        gmsh.model.mesh.generate(3)
+        return Geometry.from_gmsh()
+    finally:
+        gmsh.finalize()
+
+
+@pytest.mark.parametrize("value", [np.array([1.0, -2.0, 0.5]), np.array([1j, 2.0, -1 + 1j])])
+def test_dirichlet_edge_adjacent_boundaries(value):
+    """Two trace conditions meeting along an edge: the shared DOFs are set once (not added twice)."""
+    g = _cube_two_sides()
+    fe = element(HCurlElement, 3, 2)
+    ref = problem(g, fe, Material(a=1.0, b=1.0))
+    ref.set_boundary_condition(DirichletEdge(value, "both", g))
+    ref.assemble()
+    phys = problem(g, fe, Material(a=1.0, b=1.0))
+    phys.set_boundary_condition(DirichletEdge(value, "bottom", g))
+    phys.set_boundary_condition(DirichletEdge(value, "side", g))
+    with pytest.warns(UserWarning, match="share nodes or edges"):
+        phys.assemble()
+    np.testing.assert_array_equal(phys.DOFs.fixedDOFs, ref.DOFs.fixedDOFs)
+    assert np.iscomplexobj(phys.u) == np.iscomplexobj(value)
+    np.testing.assert_allclose(phys.u, ref.u, atol=1e-12)
+
+
 def test_normal_trace_fixes_face_dofs(cube, square):
     for mesh in (square, cube):
         fe = element(HDivElement, mesh.dim, 1)

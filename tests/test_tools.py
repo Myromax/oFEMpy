@@ -226,6 +226,42 @@ def test_point_location(dim):
     np.testing.assert_array_equal(idx, idx2)
 
 
+def test_point_location_outside_points_and_batches():
+    g = Geometry.hypercube(np.zeros(3), 1.0)
+    for _ in range(3):
+        g.uniform_refine()
+    rng = np.random.default_rng(1)
+    inside = rng.random((300, 3))
+    outside = np.vstack([rng.random((200, 3)) + [1.2, 0, 0], -rng.random((50, 3)) - 0.01])
+    loc = tools.PointLocator(g)
+    loc.batch = 64  # several batches
+    idx, bary = loc.locate(np.vstack([inside, outside]))
+    assert np.all(idx[:300] >= 0) and np.all(idx[300:] == -1) and np.isnan(bary[300:]).all()
+    np.testing.assert_allclose(np.einsum("nk,nkd->nd", bary[:300], g.co[g.el[idx[:300]]]), inside, atol=1e-12)
+    # vertices and face points are found (in one of their elements)
+    idx, bary = loc.locate(g.co)
+    assert np.all(idx >= 0) and np.all(bary >= -1e-12)
+
+
+def test_uniform_refine_volume_roi():
+    from ofempy.geometry import Region
+
+    g = Geometry.hypercube(np.zeros(3), 1.0).uniform_refine()
+    pick = [0, 5, 17, 40]
+    g.roi.append(Region("vol", g.el[pick][:, ::-1].copy()))  # any vertex order
+    vol = lambda c: np.abs(np.einsum("ij,ij->i", g.co[c[:, 1]] - g.co[c[:, 0]],
+                                     np.cross(g.co[c[:, 2]] - g.co[c[:, 0]], g.co[c[:, 3]] - g.co[c[:, 0]]))).sum() / 6
+    v0, ne = vol(g.roi[0].cells), g.Nint
+    g.uniform_refine()
+    cells = g.roi[0].cells
+    expected = np.sort(np.add.outer(np.arange(8) * ne, pick).ravel())
+    np.testing.assert_array_equal(np.sort(g.element_index(cells)), expected)
+    assert vol(cells) == pytest.approx(v0, rel=1e-14)
+    g.roi.append(Region("bad", np.array([[0, 1, 2, 3]])))
+    with pytest.raises(ValueError, match="region"):
+        g.uniform_refine()
+
+
 def test_point_location_parts():
     g = split_cube(0.4)
     idx, _, _ = tools.point_location(g, [[0.25, 0.5, 0.5], [0.75, 0.5, 0.5]], parts=["A"])
@@ -248,3 +284,26 @@ def test_plot_show_and_export(tmp_path):
     assert m.points.shape == (7, 3)
     np.testing.assert_allclose(m.point_data["E"][:, :2], X * 2)
     np.testing.assert_allclose(m.point_data["c_im"], 1)
+
+
+def test_vtu_writer_roundtrip(tmp_path):
+    """The own .vtu writer: meshio reads back mesh, parts, scalar / vector / complex fields."""
+    g = Geometry.hypercube(np.zeros(3), 1.0).uniform_refine()
+    u = g.co[:, 0] + 1j * g.co[:, 1]
+    E = np.random.default_rng(0).random((g.Nint, 3))
+    path = g.export_vtu(tmp_path / "a" / "cube", {"u": u, "x": g.co[:, 0]}, {"E": E, "flag": np.arange(g.Nint) % 2 == 0})
+    m = meshio.read(path)
+    np.testing.assert_array_equal(m.cells_dict["tetra"], g.el)
+    np.testing.assert_allclose(m.points, g.co)
+    np.testing.assert_allclose(m.point_data["u_re"], u.real)
+    np.testing.assert_allclose(m.point_data["u_im"], u.imag)
+    np.testing.assert_allclose(m.point_data["x"], g.co[:, 0])
+    np.testing.assert_allclose(m.cell_data["E"][0], E)
+    np.testing.assert_array_equal(m.cell_data["flag"][0], np.arange(g.Nint) % 2 == 0)
+    np.testing.assert_array_equal(m.cell_data["part"][0], 1)
+    # larger than one compressed block (32 kB)
+    g.uniform_refine().uniform_refine()
+    m = meshio.read(g.export_vtu(tmp_path / "fine", {"x": g.co[:, 0]}))
+    assert g.el.size * 8 > 32768  # connectivity (int64): several blocks
+    np.testing.assert_allclose(m.point_data["x"], g.co[:, 0])
+    np.testing.assert_array_equal(m.cells_dict["tetra"], g.el)

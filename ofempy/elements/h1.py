@@ -5,10 +5,10 @@ from __future__ import annotations
 import numpy as np
 import sympy as sp
 
-from ..assembly import geometry_factor, material_times, points, ref_tensor_matrices, to_sparse, to_vector
+from ..assembly import as_values, geometry_factor, material_times, points, ref_tensor_matrices, to_sparse, to_vector
 from ..legendre import LegPoly, t, x
 from ..quadrature import gauss_simplex
-from .base import tabulate
+from .base import cached_basis, tabulate
 
 __all__ = ["H1Element"]
 
@@ -60,6 +60,7 @@ class H1Element:
         self._dphi = None
 
     # ------------------------------------------------------------- basis
+    @cached_basis
     def compute_basis(self):
         leg = LegPoly().compute_polynomials(self.degree + 2)
         p = self.degree
@@ -183,7 +184,7 @@ class H1Element:
             elco = g.co[g.el[pIdx]]
             F = 0
             for q in range(w.size):
-                F = F + w[q] * P[refTet, q] * np.asarray(value(points(elco, l[q])), dtype=float).reshape(-1, 1)
+                F = F + w[q] * P[refTet, q] * as_values(value(points(elco, l[q]))).reshape(-1, 1)
         else:
             Pw = np.einsum("q,vqi->vi", w, P)[refTet]
             val = np.asarray(value)

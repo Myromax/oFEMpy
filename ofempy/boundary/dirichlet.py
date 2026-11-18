@@ -19,14 +19,12 @@ class Dirichlet(FixedBoundary):
 
     def load_vector(self, phys):
         dofs = phys.DOFs
-        complex_value = not callable(self.value) and np.iscomplexobj(self.value)
-        u = np.zeros(dofs.Nd, dtype=complex if complex_value else float)
+        values = self.value
+        if callable(values) and dofs.n2DOF is not None and self.nodes.size:
+            values = np.asarray(values(phys.geometry.co[self.nodes])).reshape(-1)
+        u = np.zeros(dofs.Nd, dtype=complex if np.iscomplexobj(values) else float)
         if dofs.n2DOF is not None and self.nodes.size:
-            vd = dofs.n2DOF[self.nodes, 0]
-            if callable(self.value):
-                u[vd] = np.asarray(self.value(phys.geometry.co[self.nodes])).reshape(-1)
-            else:
-                u[vd] = self.value
+            u[dofs.n2DOF[self.nodes, 0]] = values
         dofs.reduce_dofs(self)
         self.u = u
         return u

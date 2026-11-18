@@ -80,4 +80,9 @@ dependent, but no wave propagation) and **full wave**.
   mesh degree 0 and 1 have fewer non-gradient DOFs than LOBPCG's search
   space, so spurious zero eigenvalues appear there (as in MATLAB).
 * PlanarCapacitorCUDA uses CuPy instead of `gpuArray`.
+* The 3D H1 time stepping examples (RobinBoundary `temp_cube.py`, Taser
+  `taser.py` and `taser_test_geo.py`) solve with CG and AMG instead of an
+  LU factorisation: SciPy's SuperLU needed 30-40 s per 3D factorisation
+  (`method="direct"` in `temp_square.run` / `eqs_time_stepping` restores
+  it).
 * Not ported: `HCurl/QuasiStatic/AirCoil` (geometry only).

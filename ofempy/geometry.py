@@ -59,6 +59,17 @@ class Region:
     cells: np.ndarray  # node indices of the group's elements
 
 
+def vtk_fields(name, a):
+    """{name: a} for ParaView: 2-vectors padded to 3, complex as ``name_re`` / ``name_im``."""
+    a = np.asarray(a)
+    if np.iscomplexobj(a):
+        return {**vtk_fields(f"{name}_re", a.real), **vtk_fields(f"{name}_im", a.imag)}
+    a = a.astype(float, copy=False)
+    if a.ndim == 2 and a.shape[1] == 2:
+        a = np.column_stack([a, np.zeros(a.shape[0])])
+    return {name: a}
+
+
 @contextmanager
 def _gmsh_session():
     """Initialise gmsh if it is not running, finalise it afterwards."""
@@ -357,7 +368,9 @@ class Geometry:
 
         New nodes are the edge midpoints (node ``Nco + e`` for edge e).
         Parts, boundaries and regions of interest are refined along (child
-        k of element e is element ``e + k*Ne``, as in MATLAB).
+        k of element e is element ``e + k*Ne``, as in MATLAB; regions of
+        tetrahedra get the children of their elements, MATLAB did not refine
+        regions of interest).
         """
         nco, ne = self.Nco, self.Nint
         mid = lambda a, b: nco + self.edge_index(np.column_stack([a, b])).astype(np.int64)
@@ -389,7 +402,12 @@ class Geometry:
             return cells  # points
 
         bd = [(b, refine_cells(b.cells)) for b in self.bd]
-        roi = [(r, refine_cells(r.cells)) for r in self.roi]
+        # tetrahedra: the children of their elements, refined below
+        roi_tets = {i: self.element_index(r.cells) for i, r in enumerate(self.roi)
+                    if self.dim == 3 and r.cells.shape[1] == 4}
+        if any((e < 0).any() for e in roi_tets.values()):
+            raise ValueError("a region of interest has tetrahedra that are not mesh elements")
+        roi = [(r, None if i in roi_tets else refine_cells(r.cells)) for i, r in enumerate(self.roi)]
         self.co = np.vstack([self.co, (self.co[self.ed[:, 0]] + self.co[self.ed[:, 1]]) / 2])
         self.el = np.vstack([V[:, list(c)] for c in children]).astype(_IDX)
         for p in self.parts:
@@ -397,9 +415,13 @@ class Geometry:
         for b, cells in bd:
             b.cells = cells.astype(_IDX)
         for r, cells in roi:
-            r.cells = cells.astype(_IDX)
+            if cells is not None:
+                r.cells = cells.astype(_IDX)
         self.ed = self.fa = None
         self.prepare_mesh()
+        for i, e in roi_tets.items():
+            kids = e[None, :] + ne * np.arange(len(children))[:, None]
+            self.roi[i].cells = self.el[kids.ravel()].copy()
         return self
 
     def show(self, ax=None, **kw):
@@ -542,6 +564,18 @@ class Geometry:
         # ed is sorted lexicographically, hence its codes are increasing
         return self._lookup(self._edge_codes(self.ed), self._edge_codes(pairs))
 
+    def element_index(self, quads):
+        """Element numbers of node quadruples (N, 4) (any vertex order, 3D), -1 if not an element."""
+        def codes(q):
+            q = np.sort(np.asarray(q).reshape(-1, 4), axis=1)
+            f = self.face_index(q[:, :3])
+            return np.where(f < 0, -1, f.astype(np.int64) * self.Nco + q[:, 3])
+
+        ce = codes(self.el)
+        order = np.argsort(ce)
+        pos = self._lookup(ce[order], codes(quads))
+        return np.where(pos < 0, -1, order[np.maximum(pos, 0)])
+
     def face_index(self, triples):
         """Face numbers of node triples (N, 3) (any vertex order), -1 if not a face."""
         tri = np.sort(np.asarray(triples).reshape(-1, 3), axis=1)
@@ -562,41 +596,35 @@ class Geometry:
         ``cell_data``: {name: array (Nint,) or (Nint, k)} per element.
         The cell field ``part`` holds the part number (1-based, as in the
         material ids of export_UCD; 0 for elements in no part).
-        Vector fields with 2 components are padded to 3 for ParaView.
+        Vector fields with 2 components are padded to 3 for ParaView;
+        complex fields are written as ``<name>_re`` and ``<name>_im``.
         """
-        import meshio
+        from .io.vtu import write_vtu
 
         path = Path(path)
         if path.suffix == "":
             path = path.with_suffix(".vtu")
         path.parent.mkdir(parents=True, exist_ok=True)
 
-        def pad(a):
-            a = np.asarray(a, dtype=float)
-            if a.ndim == 2 and a.shape[1] == 2:
-                a = np.column_stack([a, np.zeros(a.shape[0])])
-            return a
-
         pdata = {}
         for name, val in (point_data or {}).items():
             val = np.asarray(val)
             if val.shape[0] < self.Nco:
                 raise ValueError(f"point field {name!r} has {val.shape[0]} values, need {self.Nco}")
-            pdata[name] = pad(val[: self.Nco])
+            pdata.update(vtk_fields(name, val[: self.Nco]))
         part = np.zeros(self.Nint, dtype=np.int32)
         for i, p in enumerate(self.parts):
             part[p.elements] = i + 1
-        cdata = {"part": [part]}
+        cdata = {"part": part}
         for name, val in (cell_data or {}).items():
             val = np.asarray(val)
             if val.shape[0] != self.Nint:
                 raise ValueError(f"cell field {name!r} has {val.shape[0]} values, need {self.Nint}")
-            cdata[name] = [pad(val)]
+            cdata.update(vtk_fields(name, val))
         pts = np.zeros((self.Nco, 3))
         pts[:, : self.dim] = self.co
         cell_type = {"tri": "triangle", "tet": "tetra"}[self.type]
-        meshio.Mesh(pts, [(cell_type, self.el)], point_data=pdata, cell_data=cdata).write(path)
-        return path
+        return write_vtu(path, pts, self.el, cell_type, pdata, cdata)
 
     def jacobian_data(self):
         """Dk = [x1-x0, x2-x0(, x3-x0)], detD = det(Dk), DinvT = Dk^{-T}."""

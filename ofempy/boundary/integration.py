@@ -14,7 +14,7 @@ from math import factorial
 
 import numpy as np
 
-from ..quadrature import gauss_simplex
+from ..quadrature import MAX_ORDER, gauss_simplex
 
 
 class BoundaryQuadrature:
@@ -98,6 +98,15 @@ class BoundaryQuadrature:
             v = value(pts)
         v = np.asarray(v)
         return (v if np.iscomplexobj(v) else v.astype(float)).reshape(nf, nq)
+
+
+def function_data_order(dim, order):
+    """Automatic quadrature order for function data, at most the highest rule on the boundary cells.
+
+    Function data are not integrated exactly anyway; without the bound,
+    high degrees in 3D asked for triangle rules beyond order 12.
+    """
+    return min(order, MAX_ORDER[dim - 1])
 
 
 def owners(el2x, idx):

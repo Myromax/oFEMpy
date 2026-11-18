@@ -14,8 +14,8 @@ python3 -m venv .venv
 .venv/bin/python -m pytest
 ```
 
-Dependencies: numpy, scipy, sympy, gmsh, meshio, pyamg; matplotlib for
-plots (`pip install -e '.[plot]'`).
+Dependencies: numpy, scipy (>= 1.12), sympy, gmsh, pyamg; matplotlib for
+plots (`pip install -e '.[plot]'`); the tests also use meshio.
 
 The PyPI `gmsh` wheel links against `libGLU.so.1`. If `import gmsh` fails
 with `libGLU.so.1: cannot open shared object file`, either install the
@@ -98,11 +98,19 @@ run with `pytest -m examples`.
 * Element bases are evaluated at many points at once: `phi(l)` is
   `(2, Nq, 1, Ns)`, `dphi(l)` / `N(l)` `(2, Nq, dim, Ns)`, the first axis
   being the `refTet` variant.  No precomputed element files are needed;
-  the bases are built with sympy in seconds.
+  the bases are built with sympy in seconds, once per element type, degree
+  and dimension in a process (later `compute_basis` calls reuse them).
 * Fixed DOFs are a boolean mask (`DOFHandler.fixed`); `freeDOFs` is derived
-  from it.  Between two Dirichlet boundaries that share nodes the first one
-  keeps them (with a warning, or `assemble(interactive=True)` to choose);
-  natural and Robin boundaries never take nodes from a Dirichlet one.
+  from it.  Between two Dirichlet boundaries that share nodes (for
+  `DirichletEdge` / `NormalTrace`: edges) the first one keeps them (with a
+  warning, or `assemble(interactive=True)` to choose); natural and Robin
+  boundaries never take nodes from a Dirichlet one.
+* `PhysicalProblem.solve(matrix=...)` lifts the Dirichlet values with the
+  matrix it solves (Physical_Problem lifted with `S + M + D + M_robin` but
+  solved with `S`) and returns a complex `u` for complex systems.
+  `solve` and `parabolic_solve` take `method="cg"` (CG with smoothed
+  aggregation AMG) for large 3D and higher order problems, whose LU
+  factorisation is slow (54k DOFs in 3D: 40 s).
 * Boundary conditions need no boundary element (`feBd`):
   `Neumann(value, name, mesh)`, `Robin(value, alpha, beta, name, mesh,
   lumped=False)`, `AbsorbingBoundaryCondition(name, mesh, factor)`,
@@ -111,19 +119,42 @@ run with `pytest -m examples`.
   mesh)`.
 * `lobpcg_mod_proj(X, S, M, n, maxit, tol, Y, dofs, YMY)`: MATLAB argument
   order without the unused `C`.
-* Export writes VTK `.vtu` (ParaView) instead of UCD `.inp`;
-  `tools.export_points` replaces `exportAtQuad`.
+* Export writes VTK `.vtu` (ParaView) instead of UCD `.inp`, with an own
+  writer (`ofempy/io/vtu.py`): zlib level 1 instead of meshio's level 6
+  gives the same file size for FE fields and writes them 1.6x faster
+  (exporting every time step dominated some examples); complex fields
+  become `<name>_re` / `<name>_im`.  `tools.export_points` replaces
+  `exportAtQuad`.
 * `PhysicalProblem.gradu` fits the local quadratic centred at the node
   (same fit as MATLAB, better conditioned).
-* Solvers and preconditioners keep MATLAB's memory design: the system
-  matrix and every AMG level are stored as `tril(A)` + `diag(A)` only.  The
-  triangle is kept with a unit diagonal so that both Gauss-Seidel sweeps
-  run in SciPy without copying it.  Aggregation uses PyAMG's C++
-  `standard_aggregation` (the same greedy algorithm; isolated nodes are
-  numbered last), the AMG damping estimate a seeded random start.
+* Solvers and preconditioners keep MATLAB's memory design by default
+  (`storage="tril"`): the system matrix and every AMG level are stored as
+  `tril(A)` + `diag(A)` only.  The triangle is kept with a unit diagonal,
+  and both Gauss-Seidel sweeps call SuperLU's triangular solve on it
+  directly (half the time of `spsolve_triangular`, which resets the
+  diagonal, checks the format and converts the matrix on every call).
+  `storage="full"` keeps `A` in CSR (the caller's matrix, not a copy) and
+  sweeps with PyAMG's compiled Gauss-Seidel kernel, faster again; as the
+  finest matrix is then shared with the Krylov solver, an AMG hierarchy
+  needs less memory than with the triangle (H1 degree 2: half), while
+  `HiptmairXu.from_problem` keeps a full copy of the restricted matrix.
+  `solve(method="cg")` uses it.  Assembled matrices are symmetric up to
+  rounding; they are used as they are (no symmetrised copy).  Complex
+  vectors are preconditioned by real and imaginary part (SciPy converts a
+  real sparse matrix to complex on every product with a complex vector).
+* Aggregation uses PyAMG's C++ `standard_aggregation` (the same greedy
+  algorithm).  Nodes without strong connections are left to the smoother,
+  as in PyAMG and the SA literature; SmoothedAggregationAMG.m made each a
+  one-node aggregate, which keeps the coarse grids of higher order
+  matrices large (H1 degree 4: operator complexity 4.2 instead of 1.3,
+  setup 13 s instead of 1.5 s, same iteration count).  The AMG damping
+  estimate uses a seeded random start.
 * SciPy has no sparse or incomplete Cholesky: `'chol'` uses CHOLMOD if
   scikit-sparse is installed, else SuperLU; `'ict'` uses ILUT (`spilu`).
-  `AdditiveJacobi.gradient_correction` also offers `solver='amg'`.
+  `AdditiveJacobi.gradient_correction` also offers `solver='amg'`.  The
+  accurate `gradient_solve` uses PCG with AMG: PCG with the non-symmetric
+  ILU stagnated at a relative residual of 1e-2 in the eddy current sweep
+  (MATLAB's `ichol` is symmetric).
 
 ## Bugs found in oFEM during the port
 
@@ -197,19 +228,28 @@ Unit cube, 560,380 tetrahedra, one process per run (MATLAB R2026a):
 
 Hiptmair-Xu, PEC cube with lowest order H(curl), PCG on S + M to 1e-8:
 
-| | MATLAB (941k free DOFs) | Python (976k free DOFs) |
-|---|---|---|
-| iterations | 11 | 11 |
-| HX setup | 5.6 s | 8.8 s |
-| PCG solve | 3.2 s (0.29 s/it) | 6.7 s (0.61 s/it) |
+| | MATLAB (941k free DOFs) | Python (978k), `storage="tril"` | Python (978k), `storage="full"` |
+|---|---|---|---|
+| iterations | 11 | 11 | 11 |
+| HX setup | 5.6 s | 7.4 s | 6.4 s |
+| PCG solve | 3.2 s (0.29 s/it) | 3.2 s (0.29 s/it) | 2.6 s (0.24 s/it) |
 
-Python peaks at 3.1 GB for this run (mesh, assembly and HX).
+Python peaks at 2.8 GB for this run (mesh, assembly and HX).  Before the
+direct SuperLU calls, the real / imaginary splitting and the aggregation
+change, the PCG solve took 0.34 s per iteration on a 879k DOF cube.
+
+OpenBLAS starts one thread per core (32 here).  Their spinning slows down
+the single threaded sparse kernels (Gauss-Seidel, CSR products) by up to
+45 % in the Krylov loops, whose vector operations call BLAS; with
+`OPENBLAS_NUM_THREADS=4` the PCG solve above takes 2.8 s (`"tril"`) /
+2.0 s (`"full"`), and the 3D heat example `temp_cube.py` 24 s instead
+of 36 s.
 
 ## Status
 
 | MATLAB | Python |
 |---|---|
-| `Geometry.m` | `ofempy/geometry.py`, `ofempy/io/inp.py` |
+| `Geometry.m` | `ofempy/geometry.py`, `ofempy/io/inp.py`, `ofempy/io/vtu.py` |
 | `DOFHandler.m` | `ofempy/dofs.py` |
 | `Physical_Problem.m`, `Initial_Condition.m`, `Volume_force.m`, `materials/Material.m` | `ofempy/problem.py`, `ofempy/volume_force.py`, `ofempy/materials.py` |
 | `elements/H1Element.m`, `HCurlElement.m`, `HDivElement.m` | `ofempy/elements/` |

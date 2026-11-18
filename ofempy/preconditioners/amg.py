@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import scipy.sparse as sps
 
-from ..linalg import SymmetricTril, spd_factor, symmetrize
+from ..linalg import SymmetricGaussSeidel, is_symmetric, spd_factor, symmetrize
 
 __all__ = ["SmoothedAggregationAMG", "aggregate"]
 
@@ -23,7 +23,11 @@ def strength(A, theta):
 
 
 def _aggregate_python(S):
-    """The greedy three-phase aggregation of SmoothedAggregationAMG.m (0-based labels)."""
+    """The greedy three-phase aggregation of SmoothedAggregationAMG.m (0-based labels).
+
+    Nodes without strong connections become one-node aggregates here, as in
+    MATLAB; :func:`aggregate` leaves them unaggregated.
+    """
     n = S.shape[0]
     ptr, ind = S.indptr, S.indices
     agg = np.full(n, -1, dtype=np.int64)
@@ -52,25 +56,31 @@ def _aggregate_python(S):
 
 
 def aggregate(A, theta):
-    """Aggregate labels (0-based) of the strength graph of ``A``.
+    """Aggregate labels (0-based) of the strength graph of ``A``; -1 for isolated nodes.
 
     Uses PyAMG's ``standard_aggregation`` (the same three-phase greedy
-    algorithm, in C++) when available.  PyAMG leaves isolated nodes
-    unaggregated; they get their own aggregates appended at the end
-    (MATLAB numbers them in phase 1, so only then the numbering differs).
+    algorithm, in C++) when available.  Nodes without strong connections
+    are not aggregated (label -1), as in PyAMG and the SA literature: they
+    are left to the smoother.  MATLAB made each of them a one-node
+    aggregate, which keeps the coarse grids of high order matrices large
+    (H1 degree 4: operator complexity 4.2 instead of 1.3, setup 9x slower).
+    The aggregates of the other nodes are those of the MATLAB algorithm.
     """
     S = strength(A, theta)
+    isolated = np.diff(S.indptr) == 0
     try:
         from pyamg.aggregation.aggregate import standard_aggregation
     except ImportError:
-        return _aggregate_python(S)
+        agg = _aggregate_python(S)
+        agg[isolated] = -1
+        used = np.unique(agg[~isolated])
+        agg[~isolated] = np.searchsorted(used, agg[~isolated])
+        return agg
     AggOp, _ = standard_aggregation(S)
     AggOp = sps.csr_array(AggOp)
     counts = np.diff(AggOp.indptr)
     agg = np.full(S.shape[0], -1, dtype=np.int64)
     agg[counts > 0] = AggOp.indices
-    lonely = np.flatnonzero(counts == 0)
-    agg[lonely] = AggOp.shape[1] + np.arange(lonely.size)
     return agg
 
 
@@ -92,24 +102,35 @@ class SmoothedAggregationAMG:
     ``x = amg.apply(b)`` is one V-cycle (``b`` may have several columns).
 
     Smoothed aggregation (Vanek, Mandel, Brezina): strength of connection
-    ``|a_ij| >= theta sqrt(a_ii a_jj)``, greedy aggregation, piecewise
-    constant tentative prolongation smoothed by one damped Jacobi step,
-    Galerkin coarse matrices.  The V-cycle uses a forward Gauss-Seidel sweep
-    before and a backward sweep after the coarse correction, so it is a
-    symmetric preconditioner (for CG).  The coarsest level is factorised.
+    ``|a_ij| >= theta sqrt(a_ii a_jj)``, greedy aggregation (nodes without
+    strong connections are left to the smoother, see :func:`aggregate`),
+    piecewise constant tentative prolongation smoothed by one damped Jacobi
+    step, Galerkin coarse matrices.  The V-cycle uses a forward Gauss-Seidel
+    sweep before and a backward sweep after the coarse correction, so it is
+    a symmetric preconditioner (for CG).  The coarsest level is factorised.
+    Complex right hand sides are cycled by real and imaginary part.
 
-    Memory: per level only the lower triangle and the diagonal are kept
-    (:class:`~ofempy.linalg.SymmetricTril`) plus the prolongation.
+    ``storage`` (see :class:`~ofempy.linalg.SymmetricGaussSeidel`):
+    ``"tril"`` (default) keeps per level only ``tril(A)`` and ``diag(A)``
+    plus the prolongation, as SmoothedAggregationAMG.m; ``"full"`` keeps
+    the matrix of every level in CSR (the finest one is the given matrix,
+    not a copy, if it is a float64 CSR matrix, symmetric up to rounding)
+    and smooths with PyAMG's kernel: faster, and as the finest matrix is
+    shared (e.g. with the Krylov solver), the hierarchy needs less memory
+    than with ``"tril"`` (H1 degree 2: half).
 
     The power iteration for the Jacobi damping uses a seeded generator
     (``seed``), so the hierarchy is reproducible (MATLAB used ``rand``).
     """
 
-    def __init__(self, A, theta=0.08, max_coarse=2000, max_levels=15, seed=0):
+    def __init__(self, A, theta=0.08, max_coarse=2000, max_levels=15, seed=0, storage="tril"):
         self.theta, self.max_coarse, self.max_levels = theta, max_coarse, max_levels
+        self.storage = storage
         rng = np.random.default_rng(seed)
-        A = symmetrize(sps.csr_array(A))
-        self.levels = []  # (SymmetricTril, P)
+        A = sps.csr_array(A)
+        if not is_symmetric(A, rtol=1e-12):  # rounding (assembly): keep A, no copy
+            A = symmetrize(A)
+        self.levels = []  # (SymmetricGaussSeidel, P, P^T)
         for k in range(1, max_levels + 1):
             n = A.shape[0]
             if n <= max_coarse or k == max_levels:
@@ -118,20 +139,25 @@ class SmoothedAggregationAMG:
             nc = int(agg.max()) + 1 if agg.size else 0
             if nc >= n or nc == 0:
                 break  # no coarsening possible
-            tril = SymmetricTril(A)
-            d = A.diagonal()
-            cnt = np.bincount(agg, minlength=nc)
-            T = sps.csr_array((1 / np.sqrt(cnt[agg]), (np.arange(n), agg)), shape=(n, nc))
+            smoother = SymmetricGaussSeidel(A, storage)
+            d = smoother.d
+            rows = np.flatnonzero(agg >= 0)
+            cnt = np.bincount(agg[rows], minlength=nc)
+            T = sps.csr_array((1 / np.sqrt(cnt[agg[rows]]), (rows, agg[rows])), shape=(n, nc))
             omega = 4 / (3 * spectral_radius(A, d, rng))
             P = (T - omega * (sps.diags_array(1 / d) @ (A @ T))).tocsr()
-            self.levels.append((tril, P))
+            # the CSC view P^T: an explicit CSR copy saves only 2-3 % of a V-cycle
+            self.levels.append((smoother, P, P.T))
             A = symmetrize(P.T @ A @ P)
-        self._nnz = [t.nnz for t, _ in self.levels] + [A.nnz]
+        self._nnz = [s.nnz for s, _, _ in self.levels] + [A.nnz]
         self.coarse = spd_factor(A)
         self.coarse_size = A.shape[0]
 
     def apply(self, b):
-        return self._vcycle(0, np.asarray(b))
+        b = np.asarray(b)
+        if np.iscomplexobj(b):  # all operators are real
+            return self._vcycle(0, b.real) + 1j * self._vcycle(0, b.imag)
+        return self._vcycle(0, b)
 
     __call__ = apply
 
@@ -143,13 +169,12 @@ class SmoothedAggregationAMG:
         from scipy.sparse.linalg import LinearOperator
 
         n = self.levels[0][0].shape[0] if self.levels else self.coarse_size
-        return LinearOperator((n, n), matvec=self.apply, dtype=float)
+        return LinearOperator((n, n), matvec=self.apply, matmat=self.apply, dtype=float)
 
     def _vcycle(self, k, b):
         if k == len(self.levels):
             return self.coarse.solve(b)
-        tril, P = self.levels[k]
-        x = tril.forward(b)  # forward Gauss-Seidel
-        x = x + P @ self._vcycle(k + 1, P.T @ (b - tril.matvec(x)))
-        x = x + tril.backward(b - tril.matvec(x))  # backward Gauss-Seidel
-        return x
+        smoother, P, R = self.levels[k]
+        x = smoother.forward(b)  # forward Gauss-Seidel
+        x = x + P @ self._vcycle(k + 1, R @ (b - smoother.matvec(x)))
+        return smoother.backward(b, x)  # backward Gauss-Seidel

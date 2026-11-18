@@ -39,7 +39,14 @@ class BoundaryCondition:
         self.faces = np.setdiff1d(self.faces, other.faces)
 
     def shares_entities(self, other):
-        return bool(np.intersect1d(self.nodes, other.nodes).size)
+        """True if both conditions act on a common node, edge or face.
+
+        Edges and faces matter for the trace conditions of H(curl) / H(div),
+        which have no node DOFs: two of them meeting along a curve would
+        otherwise both set (and add up) the DOFs of the common edges.
+        """
+        return any(np.intersect1d(a, b).size for a, b in ((self.nodes, other.nodes), (self.edges, other.edges),
+                                                           (self.faces, other.faces)))
 
 
 class FixedBoundary(BoundaryCondition):

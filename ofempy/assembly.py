@@ -9,8 +9,14 @@ from __future__ import annotations
 import numpy as np
 import scipy.sparse as sps
 
-__all__ = ["geometry_factor", "is_per_element", "material_times", "points", "ref_tensor_matrices",
+__all__ = ["as_values", "geometry_factor", "is_per_element", "material_times", "points", "ref_tensor_matrices",
            "to_sparse", "to_vector"]
+
+
+def as_values(v):
+    """``v`` as an array of floats, or of complex numbers if it is complex."""
+    v = np.asarray(v)
+    return v if np.iscomplexobj(v) else v.astype(float, copy=False)
 
 
 def is_per_element(mat, n):
@@ -87,8 +93,13 @@ def to_sparse(Me, dofs, nd):
 
 
 def to_vector(Fe, dofs, nd):
-    """Vector from element vectors ``Fe`` (Ne, Ns) and ``dofs`` (Ne, Ns)."""
-    return np.bincount(dofs.ravel(), weights=Fe.ravel(), minlength=nd)
+    """Vector from element vectors ``Fe`` (Ne, Ns) and ``dofs`` (Ne, Ns); real or complex."""
+    d = dofs.ravel()
+    Fe = np.asarray(Fe)
+    if np.iscomplexobj(Fe):  # bincount takes real weights only
+        return (np.bincount(d, weights=Fe.real.ravel(), minlength=nd)
+                + 1j * np.bincount(d, weights=Fe.imag.ravel(), minlength=nd))
+    return np.bincount(d, weights=Fe.ravel(), minlength=nd)
 
 
 def points(elco, lq):

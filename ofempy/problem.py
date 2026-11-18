@@ -44,6 +44,9 @@ class PhysicalProblem:
     #: elements per call of the element assembly routines; the element
     #: matrices, triplets and conversion memory exist only for one chunk
     assembly_chunk = 1_000_000
+    #: bound on the element matrix entries (elements x Ns^2) per chunk, about
+    #: 36 bytes each with the triplets (high degrees get smaller chunks)
+    assembly_entries = 2**25
 
     def __init__(self, element, geometry, has_stiffness=True, has_mass=False, has_damping=False):
         self.element = element
@@ -87,8 +90,9 @@ class PhysicalProblem:
     def check_boundaries(self, interactive=False):
         """Resolve boundaries that share nodes.
 
-        Two fixed (Dirichlet) boundaries sharing nodes would add their
-        values twice, so the later one loses the shared entities (or, with
+        Two fixed (Dirichlet) boundaries sharing nodes (or, for the trace
+        conditions of H(curl) / H(div), edges) would add their values twice,
+        so the later one loses the shared entities (or, with
         ``interactive=True``, the user chooses, like MATLAB's default).
         Natural and mixed boundaries are left untouched (MATLAB removed
         shared nodes from whichever came later, which could free a node of
@@ -103,13 +107,13 @@ class PhysicalProblem:
                 keep_first = True
                 if interactive:
                     while True:
-                        ans = input(f"Boundaries {ci.name!r} and {cj.name!r} share nodes. "
+                        ans = input(f"Boundaries {ci.name!r} and {cj.name!r} share nodes or edges. "
                                     f"Keep [1] {ci.name} or [2] {cj.name}? ")
                         if ans.strip() in ("1", "2"):
                             keep_first = ans.strip() == "1"
                             break
                 else:
-                    warnings.warn(f"boundaries {ci.name!r} and {cj.name!r} share nodes; "
+                    warnings.warn(f"boundaries {ci.name!r} and {cj.name!r} share nodes or edges; "
                                   f"they keep the values of {ci.name!r}", stacklevel=3)
                 (cj if keep_first else ci).remove_entities(ci if keep_first else cj)
 
@@ -121,6 +125,7 @@ class PhysicalProblem:
             raise RuntimeError("call DOFHandler.generate_dofs() before assemble()")
         self.DOFs.fixed[:] = False
         self.SPart, self.MPart, self.F = [], [], {}
+        self.b_r, self.M_robinPart = {}, {}
         self.S = self.M = self.D = None
         self.b = np.zeros(nd)
         self.u = np.zeros(nd)
@@ -166,16 +171,29 @@ class PhysicalProblem:
         return self
 
     def _assemble_chunked(self, fun, pIdx, mat):
-        """``fun(self, pIdx, mat)`` in chunks of ``assembly_chunk`` elements, summed."""
-        n, c = len(pIdx), self.assembly_chunk
+        """``fun(self, pIdx, mat)`` in chunks of elements, summed.
+
+        A chunk has at most ``assembly_chunk`` elements and
+        ``assembly_entries`` element matrix entries.  The chunk matrices are
+        summed pairwise (like a binary counter), which keeps the cost of the
+        sums at O(nnz log(chunks)) instead of O(nnz chunks).
+        """
+        n = len(pIdx)
+        ns = max(self.DOFs.el2DOF.shape[1], 1)
+        c = max(1, min(self.assembly_chunk, self.assembly_entries // (ns * ns)))
         if n <= c:
             return fun(self, pIdx, mat)
         per_element = is_per_element(mat, n)
-        A = None
+        stack = []  # (level, partial sum)
         for s in range(0, n, c):
             k = slice(s, min(s + c, n))
-            Ak = fun(self, pIdx[k], mat[k] if per_element else mat)
-            A = Ak if A is None else A + Ak
+            A, level = fun(self, pIdx[k], mat[k] if per_element else mat), 0
+            while stack and stack[-1][0] == level:
+                A, level = stack.pop()[1] + A, level + 1
+            stack.append((level, A))
+        A = stack.pop()[1]
+        while stack:
+            A = stack.pop()[1] + A
         return A
 
     # ------------------------------------------------------------- solve
@@ -187,35 +205,55 @@ class PhysicalProblem:
                 A = A + B
         return A
 
+    def _lifted_rhs(self, A, free):
+        """Right hand side for ``A`` with the Dirichlet values of ``u`` lifted.
+
+        ``assemble`` lifted them with ``system_matrix()``; for another matrix
+        (e.g. ``S`` alone while a mass or Robin matrix exists) the lifting is
+        redone with ``A``, else the Dirichlet values would be wrong.
+        """
+        uD = self.u.copy()
+        uD[free] = 0
+        if not np.any(uD):
+            return self.b
+        L = self.system_matrix()
+        if L is A:
+            return self.b
+        return self.b + L @ uD - A @ uD
+
     def solve(self, matrix=None, method="direct", tol=1e-10, maxiter=5000):
         """Solve for the free DOFs; ``u`` keeps the Dirichlet values.
 
         By default only ``S`` is used, as in Physical_Problem.solve; pass
-        ``matrix=phys.system_matrix()`` to include mass and Robin terms.
+        ``matrix=phys.system_matrix()`` to include mass and Robin terms (or
+        any other matrix, e.g. ``S + 1j * omega * M``; ``u`` becomes complex
+        if the system is).  The Dirichlet values are lifted with the matrix
+        that is solved (Physical_Problem lifted them with ``S + M + D +
+        M_robin`` but solved with ``S``).
 
         ``method``: ``"direct"`` (SuperLU) or ``"cg"`` (conjugate gradients
         with smoothed aggregation AMG, for symmetric positive definite
-        systems; much less memory than the direct solver for large 3D and
-        higher order problems).  ``tol`` and ``maxiter`` apply to CG.
+        systems; much faster and less memory than the direct solver for
+        large 3D and higher order problems).  ``tol`` and ``maxiter`` apply
+        to CG.
         """
         A = self.S if matrix is None else matrix
         free = self.DOFs.freeDOFs
+        b = self._lifted_rhs(A, free)[free]
         Aff = A[free][:, free]
+        dtype = np.result_type(self.u.dtype, b.dtype, A.dtype)
+        if self.u.dtype != dtype:
+            self.u = self.u.astype(dtype)
         if method == "direct":
-            self.u[free] = spla.spsolve(Aff.tocsc(), self.b[free])
+            self.u[free] = spla.spsolve(Aff.tocsc(), b)
         elif method == "cg":
-            from .preconditioners import SmoothedAggregationAMG
-
-            amg = SmoothedAggregationAMG(Aff)
-            x, info = spla.cg(Aff.tocsr(), self.b[free], rtol=tol, maxiter=maxiter, M=amg.aslinearoperator())
-            if info != 0:
-                warnings.warn(f"cg did not converge (info {info})", stacklevel=2)
-            self.u[free] = x
+            self.u[free] = _amg_cg(Aff, tol, maxiter)(b)
         else:
             raise ValueError("method must be 'direct' or 'cg'")
         return self.u
 
-    def parabolic_solve(self, init, timesteps, dt, folder=None, file="step", name="T", callback=None):
+    def parabolic_solve(self, init, timesteps, dt, folder=None, file="step", name="T", callback=None,
+                        method="direct", tol=1e-10, maxiter=5000):
         """Implicit Euler for ``M du/dt + (S + M_robin) u = b``.
 
         The Dirichlet values set by ``assemble`` are kept constant in time.
@@ -228,6 +266,11 @@ class PhysicalProblem:
         prefixed the folder with ``pwd``; here a relative folder is relative
         to the working directory anyway.  ``callback(i, t, u)`` is called
         after every step.  Returns the final ``u``.
+
+        ``method``: ``"direct"`` (one SuperLU factorisation for all steps) or
+        ``"cg"`` (CG with smoothed aggregation AMG, set up once and started
+        from the previous step; for large 3D problems, whose LU factors are
+        slow to compute and large).
         """
         if self.M is None:
             raise RuntimeError("parabolic_solve needs a mass matrix (has_mass=True)")
@@ -253,7 +296,14 @@ class PhysicalProblem:
 
         Mdt = self.M / dt
         A = self.S + Mdt if self.M_robin is None else self.S + Mdt + self.M_robin
-        lu = spla.splu(A[free][:, free].tocsc())
+        Aff = A[free][:, free]
+        if method == "direct":
+            lu = spla.splu(Aff.tocsc())
+            step = lambda rhs, x0: lu.solve(rhs)
+        elif method == "cg":
+            step = _amg_cg(Aff, tol, maxiter)
+        else:
+            raise ValueError("method must be 'direct' or 'cg'")
         rhs_fixed = bNat - A @ uD
 
         def output(i):
@@ -266,7 +316,7 @@ class PhysicalProblem:
         for i in range(1, timesteps + 1):
             rhs = rhs_fixed + Mdt @ self.u
             u = uD.copy()
-            u[free] = lu.solve(rhs[free])
+            u[free] = step(rhs[free], self.u[free])
             self.u = u
             output(i)
         return self.u
@@ -279,7 +329,10 @@ class PhysicalProblem:
         c = np.full((1, g.dim), 1 / (g.dim + 1))
         dphi = fe.dphi(c)[:, 0]  # (2, dim, Ns)
         ue = np.asarray(u)[self.DOFs.el2DOF]  # (Ne, Ns)
-        ref = np.einsum("eds,es->ed", dphi[g.refTet], ue)
+        ref = np.empty((g.Nint, g.dim), dtype=ue.dtype)
+        for v in range(2):  # per basis variant, no (Ne, dim, Ns) copy of the basis
+            e = g.refTet == v
+            ref[e] = ue[e] @ dphi[v].T
         return np.einsum("eij,ej->ei", g.DinvT, ref)
 
     def gradu(self, u=None):
@@ -298,16 +351,20 @@ class PhysicalProblem:
         n = 10 if g.dim == 2 else 30
         if g.Nco < n:
             raise ValueError("mesh too coarse to compute the gradient; refine it")
-        _, idx = cKDTree(g.co).query(g.co, k=n)
-        d = g.co[idx] - g.co[:, None, :]  # (Nco, n, dim) centred coordinates
-        if g.dim == 2:
-            x, y = d[..., 0], d[..., 1]
-            A = np.stack([np.ones_like(x), x, y, x * y, x**2, y**2], axis=-1)
-        else:
-            x, y, z = d[..., 0], d[..., 1], d[..., 2]
-            A = np.stack([np.ones_like(x), x, y, z, x * y, x * z, y * z, x**2, y**2, z**2], axis=-1)
-        coef = np.einsum("nij,nj->ni", np.linalg.pinv(A), u[idx])
-        return coef[:, 1:g.dim + 1]
+        tree = cKDTree(g.co)
+        grad = np.empty((g.Nco, g.dim), dtype=np.result_type(u, float))
+        for s in range(0, g.Nco, 50_000):  # blocks of nodes bound the memory of the local fits
+            k = slice(s, min(s + 50_000, g.Nco))
+            _, idx = tree.query(g.co[k], k=n)
+            d = g.co[idx] - g.co[k, None, :]  # (block, n, dim) centred coordinates
+            if g.dim == 2:
+                x, y = d[..., 0], d[..., 1]
+                A = np.stack([np.ones_like(x), x, y, x * y, x**2, y**2], axis=-1)
+            else:
+                x, y, z = d[..., 0], d[..., 1], d[..., 2]
+                A = np.stack([np.ones_like(x), x, y, z, x * y, x * z, y * z, x**2, y**2, z**2], axis=-1)
+            grad[k] = np.einsum("nij,nj->ni", np.linalg.pinv(A)[:, 1:g.dim + 1], u[idx])
+        return grad
 
     def vertex_values(self, u=None):
         """Values of ``u`` at the mesh vertices (H1 vertex DOFs)."""
@@ -317,3 +374,23 @@ class PhysicalProblem:
     def export_vtu(self, path, name="u", u=None, cell_data=None):
         """Export ``u`` at the vertices (plus optional cell fields) to ``.vtu``."""
         return self.geometry.export_vtu(path, {name: self.vertex_values(u)}, cell_data)
+
+
+def _amg_cg(A, tol, maxiter):
+    """``solve(b, x0=None)``: CG with smoothed aggregation AMG for the SPD matrix ``A``.
+
+    The AMG shares the finest matrix with CG (``storage="full"``): faster
+    than ``"tril"`` and less memory (no copy of the finest triangle).
+    """
+    from .preconditioners import SmoothedAggregationAMG
+
+    A = sps.csr_array(A)
+    M = SmoothedAggregationAMG(A, storage="full").aslinearoperator()
+
+    def solve(b, x0=None):
+        x, info = spla.cg(A, b, x0=x0, rtol=tol, maxiter=maxiter, M=M)
+        if info != 0:
+            warnings.warn(f"cg did not converge (info {info})", stacklevel=3)
+        return x
+
+    return solve
