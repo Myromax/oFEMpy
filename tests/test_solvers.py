@@ -247,6 +247,31 @@ def test_amg_pcg(h):
     assert x @ amg.apply(y) == pytest.approx(y @ amg.apply(x), rel=1e-10)
 
 
+def test_amg_improve_candidates():
+    """Smoothed candidates help where constants are a poor near null space (coefficient jumps)."""
+    A = h1_matrix(mesh(3, 0.2), 2)
+    g = mesh(3, 0.2)
+    rng = np.random.default_rng(7)
+    s = sps.diags_array(10.0 ** rng.uniform(0, 2, A.shape[0]))  # S A S: a strongly varying scale
+    As = (s @ A @ s).tocsr()
+    b = As @ rng.standard_normal(A.shape[0])
+    its = [pcg_iterations(As, b, SmoothedAggregationAMG(As, max_coarse=50, improve_candidates=k).aslinearoperator())
+           for k in (0, 4)]
+    assert its[1] < its[0]
+    # 0 sweeps: the piecewise constant tentative prolongation of SmoothedAggregationAMG.m
+    from ofempy.preconditioners.amg import spectral_radius
+
+    amg = SmoothedAggregationAMG(A, max_coarse=50, improve_candidates=0)
+    agg = aggregate(A, 0.08)
+    rows = np.flatnonzero(agg >= 0)
+    cnt = np.bincount(agg[rows])
+    T = sps.csr_array((1 / np.sqrt(cnt[agg[rows]]), (rows, agg[rows])), shape=(A.shape[0], cnt.size))
+    d = A.diagonal()
+    omega = 4 / (3 * spectral_radius(A, d, np.random.default_rng(0)))
+    P = T - omega * (sps.diags_array(1 / d) @ (A @ T))
+    assert abs(amg.levels[0][1] - P).max() < 1e-12
+
+
 # ------------------------------------------------- discrete gradient
 @pytest.mark.parametrize("dim,p", [(2, 0), (2, 1), (2, 2), (2, 3), (3, 0), (3, 1), (3, 2), (3, 3)])
 def test_ams_columns_are_gradients(dim, p):
@@ -459,3 +484,46 @@ def test_lobpcg_with_hiptmair_xu_preconditioner():
                                     preconditioner=hx.apply, verbose=False)
     _, l_ch, _, _ = lobpcg_mod_proj(X0, ph.S, ph.M, 4, 200, 1e-8, Y, ph.DOFs.freeDOFs, verbose=False)
     np.testing.assert_allclose(l_hx[:4], l_ch[:4], rtol=1e-6)
+
+
+# ------------------------------------------------- device cycles (NumPy backend)
+@pytest.mark.parametrize("smoother", ["l1jacobi", "chebyshev", "mcgs"])
+def test_device_amg_numpy(smoother):
+    from ofempy.gpu import DeviceAMG
+
+    A = h1_matrix(mesh(2, 0.08))
+    amg = DeviceAMG(SmoothedAggregationAMG(A, max_coarse=50), smoother, xp=np)
+    rng = np.random.default_rng(8)
+    x, y = rng.standard_normal((2, A.shape[0]))
+    assert x @ amg.apply(y) == pytest.approx(y @ amg.apply(x), rel=1e-10)  # symmetric
+    it = pcg_iterations(A, A @ x, spla.LinearOperator(A.shape, matvec=amg.apply))
+    assert it < pcg_iterations(A, A @ x) / 3
+
+
+@pytest.mark.parametrize("cycle", ["additive", "multiplicative"])
+@pytest.mark.parametrize("smoother", ["l1jacobi", "chebyshev", "mcgs"])
+def test_device_hiptmair_xu_numpy(smoother, cycle):
+    from ofempy.gpu import DeviceHiptmairXu
+
+    ph = hcurl_problem(mesh(3, 0.3), 0)
+    A = (ph.S + ph.M).tocsr()
+    f = ph.DOFs.freeDOFs
+    Af = A[f][:, f]
+    hx = DeviceHiptmairXu(HiptmairXu.from_problem(ph, A), smoother, cycle, xp=np)
+    rng = np.random.default_rng(9)
+    x, y = rng.standard_normal((2, f.size))
+    assert x @ hx.apply(y) == pytest.approx(y @ hx.apply(x), rel=1e-9)  # symmetric
+    b = Af @ x
+    it = pcg_iterations(Af, b, spla.LinearOperator(Af.shape, matvec=hx.apply))
+    assert it < pcg_iterations(Af, b) / 3
+    np.testing.assert_allclose(hx.apply(x + 1j * y), hx.apply(x) + 1j * hx.apply(y), rtol=1e-12, atol=1e-14)
+
+
+def test_color_rows():
+    from ofempy.gpu import color_rows
+
+    A = h1_matrix(mesh(3, 0.2), 2)
+    c = color_rows(A)
+    r, k = A.nonzero()
+    off = r != k
+    assert (c >= 0).all() and not np.any(c[r[off]] == c[k[off]])

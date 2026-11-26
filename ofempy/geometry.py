@@ -264,10 +264,14 @@ class Geometry:
         if not path.is_file():
             raise FileNotFoundError(f'geo-file "{path}" not found')
         with _gmsh_session() as gmsh:
+            # gmsh.open() clears the parser variables before reading the file,
+            # so the overrides would be lost; merge into a fresh model instead.
+            gmsh.parser.clear()
             for name, value in numbers.items():
                 gmsh.parser.setNumber(name, [float(value)])
-            gmsh.open(str(path))
+            gmsh.model.add(path.stem)
             try:
+                gmsh.merge(str(path))
                 d = gmsh.model.getDimension() if dim is None else dim
                 gmsh.model.mesh.generate(d)
                 return cls.from_gmsh(d)

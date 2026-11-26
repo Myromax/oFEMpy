@@ -40,6 +40,7 @@ dependent, but no wave propagation) and **full wave**.
 | [H1/QuasiStatic/Diffusion2D](H1/QuasiStatic/Diffusion2D) | quasi-static | transient diffusion through paper and textile with Dirichlet and Neumann boundaries |
 | [H1/QuasiStatic/RobinBoundary](H1/QuasiStatic/RobinBoundary) | quasi-static | transient heat conduction with Robin boundaries in 2D (`temp_square.py`) and 3D, degree 2 (`temp_cube.py`) |
 | [H1/QuasiStatic/Taser](H1/QuasiStatic/Taser) | quasi-static | electro-quasistatic voltage pulse in tissue, `div((kappa + eps d/dt) grad phi) = 0`: `taser_2d.py` (forearm), `taser_test_geo.py` (3D leg with ring electrodes), `simple_test.py` (two layers, exports E and J), `simple_2d.py` (purely capacitive), `taser.py` (3D leg); `eqs.py` holds the shared time stepping |
+| [H1/QuasiStatic/EQSSolvers](H1/QuasiStatic/EQSSolvers) | quasi-static | electro-quasistatics in a layered tissue block (about 100k tetrahedra): one implicit Euler step solved with SuperLU, CG with Jacobi, oFEMpy's AMG and PyAMG, in float64, float32 and mixed precision (float32 factorisation or AMG with float64 refinement / CG), and with CuPy on the GPU if available; compares time and accuracy (new, not in oFEM) |
 
 ## H(curl) (`HCurlElement`)
 
@@ -47,7 +48,7 @@ dependent, but no wave propagation) and **full wave**.
 |---|---|---|
 | [HCurl/QuasiStatic/FerriteCoil](HCurl/QuasiStatic/FerriteCoil) | quasi-static | stationary current in a coil (H1), then the time harmonic eddy current problem `S + i omega M` (BiCGStab with Hiptmair-Xu) |
 | [HCurl/QuasiStatic/Coil](HCurl/QuasiStatic/Coil) | quasi-static | the same workflow for an air coil with a ferrite rod; completed version of the unfinished `Coil.m`. Needs `Coil.brep` (28 MB, not included) from oFEM |
-| [HCurl/QuasiStatic/EddyCurrentPreconditioners](HCurl/QuasiStatic/EddyCurrentPreconditioners) | quasi-static | `eddy_current_sweep.py`: eddy currents in a copper wire over a frequency sweep with BiCGStab, AdditiveJacobi (sweep mode) and Hiptmair-Xu; `preconditioner_scaling.py`: iteration counts under mesh refinement |
+| [HCurl/QuasiStatic/EddyCurrentPreconditioners](HCurl/QuasiStatic/EddyCurrentPreconditioners) | quasi-static | `eddy_current_sweep.py`: eddy currents in a copper wire over a frequency sweep with BiCGStab, AdditiveJacobi (sweep mode) and Hiptmair-Xu; `preconditioner_scaling.py`: iteration counts under mesh refinement; `gpu_hiptmair_xu.py`: Hiptmair-Xu on the GPU (CuPy, `ofempy.gpu`) with l1-Jacobi, Chebyshev and multicolour Gauss-Seidel smoothers vs the CPU version |
 | [HCurl/FullWave/MaxwellEigenvalue2D](HCurl/FullWave/MaxwellEigenvalue2D) | full wave | eigenvalues of a 2D PEC resonator (`rect.py`), convergence study (`run_convergence.py`) |
 | [HCurl/FullWave/RectangularCavity](HCurl/FullWave/RectangularCavity) | full wave | eigenvalues of a 3D cavity resonator (port of the live script `rect.mlx`, `# %%` cells) |
 | [HCurl/FullWave/RectangularCavityConvergence](HCurl/FullWave/RectangularCavityConvergence) | full wave | convergence of the 3D cavity eigenvalues in mesh size and degree |

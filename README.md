@@ -148,8 +148,13 @@ run with `pytest -m examples`.
   as in PyAMG and the SA literature; SmoothedAggregationAMG.m made each a
   one-node aggregate, which keeps the coarse grids of higher order
   matrices large (H1 degree 4: operator complexity 4.2 instead of 1.3,
-  setup 13 s instead of 1.5 s, same iteration count).  The AMG damping
-  estimate uses a seeded random start.
+  setup 13 s instead of 1.5 s, same iteration count).  The constant
+  near null space candidate is smoothed by 4 symmetric Gauss-Seidel sweeps
+  on every level before the tentative prolongation is built
+  (`improve_candidates`, as in PyAMG; `0` is the MATLAB algorithm): with
+  coefficient jumps at degree 2 (EQSSolvers example) CG needs 56 instead of
+  97 iterations; P1 and the Hiptmair-Xu iteration counts are unchanged.
+  The AMG damping estimate uses a seeded random start.
 * SciPy has no sparse or incomplete Cholesky: `'chol'` uses CHOLMOD if
   scikit-sparse is installed, else SuperLU; `'ict'` uses ILUT (`spilu`).
   `AdditiveJacobi.gradient_correction` also offers `solver='amg'`.  The
@@ -261,6 +266,44 @@ Without the limit (32 BLAS threads) the PCG solve above takes 3.2 s
 (`"tril"`) / 2.4 s (`"full"`), CG with AMG (`storage="full"`) on the 3D
 heat problem (54k DOFs) 0.41 s instead of 0.27 s, and LOBPCG for the
 degree 2 cavity 4.8 s instead of 2.9 s.
+
+## GPU (optional)
+
+`ofempy.gpu` runs the AMG and Hiptmair-Xu cycles on a GPU with CuPy (ROCm
+or CUDA; `xp=numpy` runs the same code on the CPU).  The hierarchies are
+set up on the CPU and copied once; Gauss-Seidel, which updates one row
+after another, is replaced by a parallel smoother: `"l1jacobi"`,
+`"chebyshev"` (degree 2) or `"mcgs"` (multicolour Gauss-Seidel), in the
+additive or the multiplicative cycle:
+
+```python
+hx = HiptmairXu.from_problem(phys, A)                    # CPU setup
+dhx = ofempy.gpu.DeviceHiptmairXu(hx, smoother="chebyshev", cycle="multiplicative")
+x, info = cupyx.scipy.sparse.linalg.cg(ofempy.gpu.device_csr(Af), b, M=dhx.aslinearoperator())
+```
+
+PEC cube, 978k free DOFs, CG to 1e-8 (Radeon RX 7900 GRE, ROCm 7.0, CuPy 14;
+`examples/HCurl/QuasiStatic/EddyCurrentPreconditioners/gpu_hiptmair_xu.py`):
+
+| preconditioner | iterations | solve | per iteration |
+|---|---|---|---|
+| CPU, multiplicative, Gauss-Seidel | 11 | 3.13 s | 285 ms |
+| GPU, Jacobi only | 1456 | 1.35 s | 1 ms |
+| GPU, additive, l1-Jacobi | 31 | 0.19 s | 6 ms |
+| GPU, additive, Chebyshev | 21 | 0.19 s | 9 ms |
+| GPU, additive, multicolour GS | 23 | 11.9 s | 519 ms |
+| GPU, multiplicative, l1-Jacobi | 18 | 0.18 s | 10 ms |
+| GPU, multiplicative, Chebyshev | 9 | 0.14 s | 15 ms |
+| GPU, multiplicative, multicolour GS | 11 | 7.2 s | 651 ms |
+
+The CPU setup (7.9 s) is shared; copying and the smoothers add 2-4 s
+(multicolour GS: 22 s for the colouring).  Multicolour Gauss-Seidel has as
+few iterations as Gauss-Seidel but launches small kernels for every colour
+and is slow; Chebyshev in the multiplicative cycle is the best choice (22x
+faster than the CPU solve).  Two pitfalls: CuPy's sparse products silently
+return wrong results with 64-bit indices (`device_csr` converts to 32 bit),
+and ROCm compiles every kernel at first use (about 20 s each; keep CuPy's
+kernel cache between runs).
 
 ## Status
 

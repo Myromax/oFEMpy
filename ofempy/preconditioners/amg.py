@@ -120,18 +120,29 @@ class SmoothedAggregationAMG:
     shared (e.g. with the Krylov solver), the hierarchy needs less memory
     than with ``"tril"`` (H1 degree 2: half).
 
+    ``improve_candidates``: symmetric Gauss-Seidel sweeps on ``A B = 0`` that
+    smooth the near null space candidate ``B`` (the constants) on every
+    level before the tentative prolongation interpolates it (as PyAMG's
+    ``improve_candidates``); the aggregate norms of ``B`` are the next
+    level's candidate.  With coefficient jumps and higher degrees this
+    matters (EQS example, H1 degree 2: 56 instead of 97 CG iterations, 4
+    sweeps); P1 and the Hiptmair-Xu auxiliary problems are unchanged.  ``0``
+    is SmoothedAggregationAMG.m: constants on every level.
+
     The power iteration for the Jacobi damping uses a seeded generator
     (``seed``), so the hierarchy is reproducible (MATLAB used ``rand``).
     """
 
-    def __init__(self, A, theta=0.08, max_coarse=2000, max_levels=15, seed=0, storage="tril"):
+    def __init__(self, A, theta=0.08, max_coarse=2000, max_levels=15, seed=0, storage="tril",
+                 improve_candidates=4):
         self.theta, self.max_coarse, self.max_levels = theta, max_coarse, max_levels
-        self.storage = storage
+        self.storage, self.improve_candidates = storage, improve_candidates
         rng = np.random.default_rng(seed)
         A = sps.csr_array(A)
         if not is_symmetric(A, rtol=1e-12):  # rounding (assembly): keep A, no copy
             A = symmetrize(A)
         self.levels = []  # (SymmetricGaussSeidel, P, P^T)
+        B = np.ones(A.shape[0])  # near null space candidate (constants)
         for k in range(1, max_levels + 1):
             n = A.shape[0]
             if n <= max_coarse or k == max_levels:
@@ -143,14 +154,26 @@ class SmoothedAggregationAMG:
             smoother = SymmetricGaussSeidel(A, storage)
             d = smoother.d
             rows = np.flatnonzero(agg >= 0)
-            cnt = np.bincount(agg[rows], minlength=nc)
-            T = sps.csr_array((1 / np.sqrt(cnt[agg[rows]]), (rows, agg[rows])), shape=(n, nc))
+            zero = np.zeros(n)
+            for _ in range(improve_candidates):  # symmetric Gauss-Seidel on A B = 0
+                B = smoother.backward(zero, smoother.forward(zero, B))
+            # tentative prolongation: B restricted to each aggregate, normalised; the
+            # aggregate norms are the candidate of the next level
+            norms = np.sqrt(np.bincount(agg[rows], weights=B[rows] ** 2, minlength=nc))
+            if np.any(norms == 0):  # degenerate aggregate: fall back to constants there
+                bad = norms[agg[rows]] == 0
+                B[rows[bad]] = 1.0
+                norms = np.sqrt(np.bincount(agg[rows], weights=B[rows] ** 2, minlength=nc))
+            T = sps.csr_array((B[rows] / norms[agg[rows]], (rows, agg[rows])), shape=(n, nc))
+            # without improvement every level starts from constants again (SmoothedAggregationAMG.m)
+            B = norms if improve_candidates else np.ones(nc)
             omega = 4 / (3 * spectral_radius(A, d, rng))
             P = (T - omega * (sps.diags_array(1 / d) @ (A @ T))).tocsr()
             # the CSC view P^T: an explicit CSR copy saves only 2-3 % of a V-cycle
             self.levels.append((smoother, P, P.T))
             A = symmetrize(P.T @ A @ P)
         self._nnz = [s.nnz for s, _, _ in self.levels] + [A.nnz]
+        self.coarse_matrix = A  # at most max_coarse rows (for copies of the hierarchy, ofempy.gpu)
         self.coarse = spd_factor(A)
         self.coarse_size = A.shape[0]
 
