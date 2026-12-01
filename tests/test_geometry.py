@@ -133,6 +133,35 @@ def test_reorder_ac_random():
             np.testing.assert_array_equal(parity(g.el), parity(el))
 
 
+def test_from_geo_numbers(tmp_path, monkeypatch):
+    """Parser variables reach the .geo file (gmsh.open used to drop them: "Unknown variable")."""
+    geo = tmp_path / "box.geo"
+    geo.write_text('SetFactory("OpenCASCADE");\n'
+                   'DefineConstant[ b = 1 ];\n'
+                   'Box(1) = {0, 0, 0, a, b, 1};\n'
+                   'Physical Volume("M:Box") = 1;\n'
+                   'Mesh.MeshSizeMax = 0.5;\n')
+    g = Geometry.from_geo(geo, a=3, b=2)
+    np.testing.assert_allclose(g.co.max(axis=0), [3, 2, 1])
+    assert [p.name for p in g.parts] == ["Box"]
+    # Merged files are found relative to the .geo file, whatever the working directory.
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    gmsh.initialize()
+    gmsh.model.occ.addBox(0, 0, 0, 2, 1, 1)
+    gmsh.model.occ.synchronize()
+    gmsh.write(str(sub / "part.brep"))
+    gmsh.finalize()
+    merged = tmp_path / "merged.geo"
+    merged.write_text('SetFactory("OpenCASCADE");\nMerge "sub/part.brep";\n'
+                      'Physical Volume("M:Box") = 1;\nMesh.MeshSizeMax = 0.5;\n')
+    monkeypatch.chdir(sub)
+    np.testing.assert_allclose(Geometry.from_geo(merged).co.max(axis=0), [2, 1, 1])
+    # Last: after a parse error gmsh (4.15) cannot parse any .geo file again in this process.
+    with pytest.raises(Exception, match="Unknown variable"):
+        Geometry.from_geo(geo)                    # 'a' has no default
+
+
 def test_from_msh_roundtrip(gmsh_session, tmp_path):
     two_rectangles()
     direct = Geometry.from_gmsh()

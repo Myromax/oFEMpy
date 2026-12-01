@@ -257,6 +257,10 @@ class Geometry:
         defaults).  ``dim`` defaults to the dimension of the model.  Merged
         files (e.g. ``Merge "part.brep"``) are found relative to the
         ``.geo`` file.
+
+        After a parse error (e.g. a missing variable), gmsh 4.15 cannot parse
+        any ``.geo`` file again in the same process ("syntax error"), even
+        after ``gmsh.finalize()``; restart Python.
         """
         path = Path(path)
         if path.suffix == "":
@@ -264,9 +268,12 @@ class Geometry:
         if not path.is_file():
             raise FileNotFoundError(f'geo-file "{path}" not found')
         with _gmsh_session() as gmsh:
+            # gmsh.open resets the whole project, including parser variables set beforehand
+            # ("Unknown variable"). Reset explicitly, then set the variables, then merge.
+            gmsh.clear()
             for name, value in numbers.items():
                 gmsh.parser.setNumber(name, [float(value)])
-            gmsh.open(str(path))
+            gmsh.merge(str(path))
             try:
                 d = gmsh.model.getDimension() if dim is None else dim
                 gmsh.model.mesh.generate(d)
