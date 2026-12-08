@@ -12,13 +12,14 @@ Conventions that differ from the MATLAB version:
 from .boundary import (AbsorbingBoundaryCondition, Dirichlet, DirichletEdge, Neumann, NormalTrace, Robin,
                        WaveguideInput)
 from .dofs import DOFHandler
-from .elements import H1Element, HCurlElement, HDivElement
+from .elements import H1Element, HCurlCondensedElement, HCurlElement, HDivElement
 from .geometry import Boundary, Geometry, Part
 from .materials import Material
 from .problem import InitialCondition, PhysicalProblem
 from .quadrature import gauss_simplex
 from .volume_force import VolumeForce
 
-__all__ = ["AbsorbingBoundaryCondition", "Boundary", "DOFHandler", "Dirichlet", "DirichletEdge", "Geometry", "H1Element", "HCurlElement",
+__all__ = ["AbsorbingBoundaryCondition", "Boundary", "DOFHandler", "Dirichlet", "DirichletEdge", "Geometry", "H1Element",
+           "HCurlCondensedElement", "HCurlElement",
            "HDivElement", "InitialCondition", "Material", "Neumann", "NormalTrace", "Part", "PhysicalProblem",
            "Robin", "VolumeForce", "WaveguideInput", "gauss_simplex"]
