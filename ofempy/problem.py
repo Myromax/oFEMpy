@@ -40,6 +40,10 @@ class PhysicalProblem:
     part matrices ``SPart``/``MPart`` (sharing memory with ``S``/``M`` when
     there is only one part), the right hand side ``b`` with the Dirichlet
     values lifted, and ``u`` holding the Dirichlet values.
+
+    With an element that condenses its interior DOFs
+    (:class:`~ofempy.elements.HCurlCondensedElement`), ``S`` is the
+    condensed system ``S + mass_factor * M`` and ``M`` is ``None``.
     """
 
     #: elements per call of the element assembly routines; the element
@@ -134,7 +138,13 @@ class PhysicalProblem:
         def add(total, part):
             return part if total is None else total + part
 
-        for i, part in enumerate(g.parts):
+        condensed = getattr(self.element, "static_condensation", False)
+        if condensed:
+            # S + mass_factor * M with the interior DOFs eliminated per element
+            self.S, self.SPart, self.b, self.F = self.element.assemble_condensed(self)
+            self.u = self.u.astype(self.b.dtype)
+
+        for i, part in enumerate(g.parts if not condensed else ()):
             pIdx = part.elements
             if self.has_stiffness:
                 Si = self._assemble_chunked(self.element.assemble_stiffness, pIdx,
