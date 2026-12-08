@@ -351,6 +351,19 @@ x, cdf = srom.output_cdf(Z)
   * The CDF error of each input included the other inputs' columns.
   * runSROM.m plotted `cumsum(best_props)` against the sorted outputs
     without sorting the probabilities with them.  `output_cdf` sorts both.
+* `PCE` (polynomial chaos expansion, new) expands the output in Hermite
+  polynomials (normal germ) or Legendre polynomials (uniform germ) of the
+  inputs, up to a total degree (optionally with a hyperbolic truncation
+  `q < 1`).  Inputs of any other distribution, such as logistic, are
+  mapped to the germ through their CDF.  The coefficients come from
+  Gauss quadrature (`method="quadrature"`, `points**dim` runs: 2 inputs at
+  degree 4 need 25 runs instead of DDI's 961).  They can also come from
+  least squares (`method="regression"`) on Latin hypercube samples or on
+  existing runs (`samples=ddi.samples`), which also gives a leave-one-out
+  error.  `mean`, `variance`, `sobol()` (first-order and total indices),
+  the surrogate `pce(X)` and the sampled `distribution()` / `pdf()`
+  follow.  Outputs may be complex or vectors (one column per frequency,
+  say); pass `fn=np.abs` for the distribution of `|Z|`.
 * `makedist(name, **params)` converts MATLAB `makedist` names and
   parameters to frozen `scipy.stats` distributions.  Every method also
   accepts SciPy distributions directly.
