@@ -2,7 +2,7 @@
 
 <https://github.com/Myromax/oFEMpy>
 
-Python port of [oFEM](../oFEM) (`source/+ofem_v2`): H1, H(curl) and H(div)
+Python port of [oFEM](https://github.com/HSU-TET/oFEM) (`source/+ofem_v2`): H1, H(curl) and H(div)
 finite elements of arbitrary degree on triangles and tetrahedra, boundary
 conditions, time stepping, AMG / Hiptmair-Xu preconditioners and LOBPCG.
 
@@ -77,7 +77,7 @@ cap.export_vtu("export/2dCapacitor", "U", cell_data={"E": cap.grad_cell()})
 
 ## Examples
 
-[examples/](examples/README.md) contains ports of all oFEM examples (H1,
+[examples/](https://github.com/Myromax/oFEMpy/tree/main/examples) contains ports of all oFEM examples (H1,
 H(curl), H(div), tools).  They are not part of the package; the fast ones
 run with `pytest -m examples`.
 
@@ -394,4 +394,4 @@ Not ported:
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+MIT, see [LICENSE](https://github.com/Myromax/oFEMpy/blob/main/LICENSE).
