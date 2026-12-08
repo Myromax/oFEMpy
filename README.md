@@ -305,6 +305,56 @@ return wrong results with 64-bit indices (`device_csr` converts to 32 bit),
 and ROCm compiles every kernel at first use (about 20 s each; keep CuPy's
 kernel cache between runs).
 
+## Stochastic methods
+
+`ofempy.stochastic` gives the distribution of a scalar model output (for
+example a transfer impedance) when some inputs are random and
+independent.  A method chooses the input values at which to run the
+model, then turns the outputs into a distribution.  The methods were
+ported from the emc_2026 studies, where they were written in MATLAB
+alongside oFEM:
+
+```python
+from ofempy.stochastic import DDI, SROM, makedist
+
+inputs = [makedist("Logistic", mu=32.4e6, sigma=2e6),   # conductivity
+          makedist("Normal", mu=0.9, sigma=0.01)]       # optical coverage
+
+ddi = DDI(inputs, 31)                    # 31 x 31 grid on mean +- 3 std
+Z = [abs(model(k, K)) for k, K in ddi.samples]
+x, pdf, cdf = ddi.distribution(Z)
+
+srom = SROM(inputs, 100)                 # 100 samples with optimised probabilities
+srom.optimize(10, rng=0)
+Z = [abs(model(k, K)) for k, K in srom.best_samples]
+x, cdf = srom.output_cdf(Z)
+```
+
+* `DDI` (direct domain integration, `DDI.m`) triangulates a tensor grid
+  over the input box and integrates the joint pdf over every simplex.
+  The probability of each simplex is then spread uniformly over the range
+  of the outputs at its vertices.  It works with 1, 2 or 3 inputs
+  (DDI.m: 2 inputs).  The samples are in the order of MATLAB's
+  `ddi.co`, and the results agree with DDI.m to rounding.  The grid is
+  triangulated in normalised coordinates, because inputs of very
+  different size make Qhull drop most of the grid.
+* `SROM` (stochastic reduced order model, `SROM.m`) draws random sample
+  sets.  For each set it optimises the sample probabilities so that the
+  input CDFs, the first `max_moment` moments and `E[X X^T]` match those of
+  the distributions.  It keeps the best set.  SciPy's SLSQP with exact
+  gradients replaces fmincon with finite differences: 10 runs with 100
+  samples take about 1 s.  Three bugs in SROM.m are fixed:
+  * SROM.m took the moment and correlation targets from the uniform
+    plotting grid (mean +- 4 std), with the grid lines of the inputs paired
+    as if they were perfectly correlated.  The targets are now the moments
+    of the distributions.
+  * The CDF error of each input included the other inputs' columns.
+  * runSROM.m plotted `cumsum(best_props)` against the sorted outputs
+    without sorting the probabilities with them.  `output_cdf` sorts both.
+* `makedist(name, **params)` converts MATLAB `makedist` names and
+  parameters to frozen `scipy.stats` distributions.  Every method also
+  accepts SciPy distributions directly.
+
 ## Status
 
 | MATLAB | Python |
@@ -318,6 +368,7 @@ kernel cache between runs).
 | `preconditioners/SmoothedAggregationAMG.m`, `HiptmairXu.m`, `AdditiveJacobi.m` | `ofempy/preconditioners/` |
 | `solvers/lobpcgModProj.m` | `ofempy/solvers/lobpcg.py` |
 | `tools/reconstruct*`, `nodal*Recovery`, `matrix*Recovery`, `integrateOverROI`, `pointLocation`, `plot`, `exportAtQuad` | `ofempy/tools.py` |
+| emc_2026 `Simulation/stochastic/DDI.m`, `SROM.m` | `ofempy/stochastic/` |
 
 Not ported:
 
