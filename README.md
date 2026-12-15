@@ -1,5 +1,7 @@
 # ofempy
 
+[![tests](https://github.com/Myromax/oFEMpy/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/Myromax/oFEMpy/actions/workflows/tests.yml)
+
 <https://github.com/Myromax/oFEMpy>
 
 Python port of [oFEM](https://github.com/HSU-TET/oFEM) (`source/+ofem_v2`): H1, H(curl) and H(div)
