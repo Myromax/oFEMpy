@@ -21,6 +21,7 @@ import numpy as np
 import scipy.sparse.linalg as spla
 
 from ..assembly import as_values, to_sparse, to_vector
+from ..linalg import direct_threads
 from .base import FixedBoundary
 from .integration import BoundaryQuadrature, function_data_order
 
@@ -67,7 +68,8 @@ class _TraceBoundary(FixedBoundary):
             if known.size and np.any(phys.u[known]):
                 b = b - M[bd][:, known] @ phys.u[known]
             u = u.astype(np.result_type(u, b))  # complex data give complex values
-            u[bd] = spla.spsolve(M[bd][:, bd].tocsc(), b)
+            with direct_threads():
+                u[bd] = spla.spsolve(M[bd][:, bd].tocsc(), b)
         dofs.reduce_dofs(self)
         self.u = u
         return u

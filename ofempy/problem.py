@@ -10,7 +10,7 @@ import scipy.sparse.linalg as spla
 
 from .assembly import is_per_element
 from .boundary import FixedBoundary, MixedBoundary, NaturalBoundary
-from .linalg import krylov_threads
+from .linalg import direct_threads, krylov_threads
 
 __all__ = ["InitialCondition", "PhysicalProblem"]
 
@@ -256,7 +256,8 @@ class PhysicalProblem:
         if self.u.dtype != dtype:
             self.u = self.u.astype(dtype)
         if method == "direct":
-            self.u[free] = spla.spsolve(Aff.tocsc(), b)
+            with direct_threads():
+                self.u[free] = spla.spsolve(Aff.tocsc(), b)
         elif method == "cg":
             self.u[free] = _amg_cg(Aff, tol, maxiter)(b)
         else:
@@ -309,8 +310,12 @@ class PhysicalProblem:
         A = self.S + Mdt if self.M_robin is None else self.S + Mdt + self.M_robin
         Aff = A[free][:, free]
         if method == "direct":
-            lu = spla.splu(Aff.tocsc())
-            step = lambda rhs, x0: lu.solve(rhs)
+            with direct_threads():
+                lu = spla.splu(Aff.tocsc())
+
+            def step(rhs, x0):
+                with direct_threads():
+                    return lu.solve(rhs)
         elif method == "cg":
             step = _amg_cg(Aff, tol, maxiter)
         else:

@@ -193,7 +193,45 @@ def test_parabolic_matches_manual_loop(square, robin):
         new = uD.copy()
         new[free] = spla.spsolve(A[free][:, free].tocsc(), rhs[free])
         ref = new
-    np.testing.assert_allclose(u, ref, rtol=1e-12)
+    # atol: degree 2 DOFs near zero differ by rounding (~1e-13 on Windows / x86-64)
+    np.testing.assert_allclose(u, ref, rtol=1e-12, atol=1e-12 * np.abs(ref).max())
+
+
+def test_direct_solves_limit_blas_threads(square, monkeypatch):
+    """solve / parabolic_solve with method="direct" run SuperLU with DIRECT_BLAS_THREADS OpenBLAS threads;
+    other BLAS libraries keep their threads."""
+    import scipy.sparse.linalg as spla
+    from threadpoolctl import threadpool_info
+
+    import ofempy.linalg as la
+
+    blas = lambda: {(i["internal_api"], i["num_threads"]) for i in threadpool_info() if i["user_api"] == "blas"}
+    before = blas()
+    limited = {(api, 1 if api == "openblas" else n) for api, n in before}
+    seen = []
+    spsolve, splu = spla.spsolve, spla.splu
+
+    class LU:
+        def __init__(self, A):
+            seen.append(("splu", blas()))
+            self.lu = splu(A)
+
+        def solve(self, b):
+            seen.append(("lu.solve", blas()))
+            return self.lu.solve(b)
+
+    monkeypatch.setattr(spla, "spsolve", lambda *a, **kw: (seen.append(("spsolve", blas())), spsolve(*a, **kw))[1])
+    monkeypatch.setattr(spla, "splu", LU)
+    phys = heat_problem(square, 2)
+    phys.solve(phys.system_matrix())
+    phys.parabolic_solve(InitialCondition(280.0), 2, 0.1)
+    assert [s for s, _ in seen] == ["spsolve", "splu", "lu.solve", "lu.solve"]
+    assert all(t == limited for _, t in seen)
+    assert blas() == before
+    monkeypatch.setattr(la, "DIRECT_BLAS_THREADS", None)
+    seen.clear()
+    phys.solve(phys.system_matrix())
+    assert seen == [("spsolve", before)]
 
 
 def test_parabolic_reaches_steady_state(square):

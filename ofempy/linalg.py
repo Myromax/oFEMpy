@@ -9,8 +9,9 @@ import numpy as np
 import scipy.sparse as sps
 import scipy.sparse.linalg as spla
 
-__all__ = ["KRYLOV_BLAS_THREADS", "SymmetricGaussSeidel", "blas_threads", "drop_zero_columns", "ilu_factor",
-           "is_symmetric", "krylov_threads", "real_matvec", "spd_factor", "symmetrize"]
+__all__ = ["DIRECT_BLAS_THREADS", "KRYLOV_BLAS_THREADS", "SymmetricGaussSeidel", "blas_threads", "direct_threads",
+           "drop_zero_columns", "ilu_factor", "is_symmetric", "krylov_threads", "real_matvec", "spd_factor",
+           "symmetrize"]
 
 #: BLAS threads in the Krylov loops that ofempy runs itself (the CG of
 #: ``solve`` / ``parabolic_solve`` with ``method="cg"``,
@@ -18,11 +19,21 @@ __all__ = ["KRYLOV_BLAS_THREADS", "SymmetricGaussSeidel", "blas_threads", "drop_
 #: ``lobpcg_mod_proj``); ``None`` leaves the BLAS libraries alone
 KRYLOV_BLAS_THREADS = 1
 
+#: OpenBLAS threads in the SuperLU solves of ``solve`` / ``parabolic_solve``
+#: with ``method="direct"`` and of the normal-trace boundary projection.
+#: SuperLU makes many small BLAS calls; for complex systems OpenBLAS wakes
+#: its whole pool for each, so threads only cost time (3D H(curl) degree 2,
+#: n = 12k, Ryzen 9950X: 1.9 s on 1 thread, 42.7 s on 32).  Real systems
+#: take the same time on 1 and 32 threads (H1 degree 2, n = 55k: 24 s).
+#: Other BLAS libraries are left alone: AOCL-BLAS takes about the same time
+#: on 1 to 32 threads for both.  ``None`` leaves OpenBLAS alone too
+DIRECT_BLAS_THREADS = 1
+
 _THREADPOOLS = None  # threadpoolctl controller, created on first use
 
 
 @contextmanager
-def blas_threads(limit=1):
+def blas_threads(limit=1, internal_api=None):
     """Limit the threads of the BLAS libraries (OpenBLAS, MKL, ...) inside the ``with`` block.
 
     Krylov solvers spend their time in sparse products (single threaded) and
@@ -31,15 +42,18 @@ def blas_threads(limit=1):
     threads keep spinning, competing with the sparse kernels for memory
     bandwidth.  On 32 cores one BLAS thread saved 10-35 % of the time of CG
     with AMG or Hiptmair-Xu and 20-40 % of LOBPCG.  ofempy limits its own
-    Krylov loops (see ``KRYLOV_BLAS_THREADS``); wrap your own solver calls::
+    Krylov loops (see ``KRYLOV_BLAS_THREADS``) and SuperLU solves (see
+    ``DIRECT_BLAS_THREADS``); wrap your own solver calls::
 
         with blas_threads():
             x, info = spla.bicgstab(A, b, M=hx.aslinearoperator())
 
     Limiting inside a preconditioner would not help: the spinning comes
-    from the solver's own BLAS calls.  ``limit=None`` does not limit.  Uses
-    threadpoolctl: the limit holds for the whole process while the block
-    runs, for the BLAS libraries loaded at the first call.
+    from the solver's own BLAS calls.  ``limit=None`` does not limit.
+    ``internal_api`` (e.g. ``"openblas"``, as threadpoolctl names it) limits
+    only that BLAS library.  Uses threadpoolctl: the limit holds for the
+    whole process while the block runs, for the BLAS libraries loaded at the
+    first call.
     """
     if limit is None:
         yield
@@ -49,13 +63,21 @@ def blas_threads(limit=1):
         from threadpoolctl import ThreadpoolController
 
         _THREADPOOLS = ThreadpoolController()
-    with _THREADPOOLS.limit(limits=limit, user_api="blas"):
+    pools = _THREADPOOLS.select(user_api="blas")
+    if internal_api is not None:
+        pools = pools.select(internal_api=internal_api)
+    with pools.limit(limits=limit):
         yield
 
 
 def krylov_threads():
     """``blas_threads(KRYLOV_BLAS_THREADS)``: the limit of ofempy's own Krylov loops."""
     return blas_threads(KRYLOV_BLAS_THREADS)
+
+
+def direct_threads():
+    """``blas_threads(DIRECT_BLAS_THREADS, "openblas")``: the limit of ofempy's own SuperLU solves."""
+    return blas_threads(DIRECT_BLAS_THREADS, "openblas")
 
 
 def symmetrize(A):
