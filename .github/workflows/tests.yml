@@ -1,0 +1,48 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  pytest:
+    name: pytest (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # x86 alongside ARM, so an ARM-only failure is distinguishable from a general one.
+        os: [ubuntu-24.04-arm, ubuntu-24.04]
+        python: ["3.12"]
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      # gmsh and pyamg have no linux-aarch64 wheels on PyPI; conda-forge has both.
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: ofempy
+          cache-environment: true
+          create-args: >-
+            python=${{ matrix.python }}
+            numpy scipy sympy gmsh python-gmsh pyamg threadpoolctl
+            libblas=*=*openblas
+            pytest matplotlib-base meshio pip "setuptools>=77"
+
+      - name: Install ofempy
+        run: pip install --no-deps --no-build-isolation -e .
+
+      - name: Environment
+        run: |
+          uname -m
+          python -c "import numpy, scipy, pyamg, gmsh; print(numpy.__version__, scipy.__version__, pyamg.__version__, gmsh.__version__)"
+          python -m threadpoolctl -i numpy scipy
+
+      - name: Tests
+        env:
+          MPLBACKEND: Agg
+        run: pytest -q
