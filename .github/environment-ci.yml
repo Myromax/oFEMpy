@@ -1,0 +1,19 @@
+# CI environment. gmsh and pyamg have no linux-aarch64 wheels on PyPI; conda-forge has both.
+# Python itself is set per job in the workflow matrix.
+name: ofempy
+channels:
+  - conda-forge
+dependencies:
+  - numpy
+  - scipy
+  - sympy
+  - gmsh
+  - python-gmsh
+  - pyamg
+  - threadpoolctl
+  - libblas=*=*openblas
+  - pytest
+  - matplotlib-base
+  - meshio
+  - pip
+  - setuptools>=77

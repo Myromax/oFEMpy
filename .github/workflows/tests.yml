@@ -20,18 +20,13 @@ jobs:
       run:
         shell: bash -el {0}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      # gmsh and pyamg have no linux-aarch64 wheels on PyPI; conda-forge has both.
       - uses: mamba-org/setup-micromamba@v2
         with:
-          environment-name: ofempy
+          environment-file: .github/environment-ci.yml
+          create-args: python=${{ matrix.python }}
           cache-environment: true
-          create-args: >-
-            python=${{ matrix.python }}
-            numpy scipy sympy gmsh python-gmsh pyamg threadpoolctl
-            libblas=*=*openblas
-            pytest matplotlib-base meshio pip "setuptools>=77"
 
       - name: Install ofempy
         run: pip install --no-deps --no-build-isolation -e .
